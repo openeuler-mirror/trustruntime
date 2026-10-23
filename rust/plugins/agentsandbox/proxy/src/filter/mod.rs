@@ -18,5 +18,7 @@
 
 pub mod engine;
 pub mod matcher;
+pub mod normalize;
 
 pub use engine::evaluate;
+pub use normalize::{normalize_path, PathNormError};

@@ -33,7 +33,9 @@
 //!     ├─ 未命中 → current_global() 配置快照（热更新天然生效）
 //!     │    ├─ 配置缺失 → 503 + 审计 config_not_found
 //!     │    ├─ [规则含 binary 条件] binary_path 未解析 → 403 binary_not_found
-//!     │    ├─ evaluate()（黑>白>默认，四维 AND 短路）
+//!     │    ├─ 路径百分号解码失败（非法 % 序列/非 UTF-8）→ 403 malformed_path
+//!     │    ├─ evaluate()（黑>白>默认，四维 AND 短路；uri 维度两形式
+//!     │    │    匹配——wire 原始 + 百分号全解码，2026-11 编码防绕过）
 //!     │    │    └─ deny → 403/503 阻断响应 + 审计
 //!     │    ├─ allow → 懒建目标连接（按协商 ALPN，D5）→ hyper client 转发
 //!     │    │    → 流式回传响应 → 审计（真实 status_code——Q6 修复）
@@ -544,6 +546,29 @@ async fn handle_request(
         return Ok(audit_deny(&entry, Reason::BinaryNotFound));
     }
 
+    // 2.2 路径规范化（2026-11 百分号编码防绕过）：原始 wire 路径与
+    //     全解码路径两形式参与 uri 维度匹配（源站按 RFC 3986 解码
+    //     `%6F` 等编码后路由到与明文形式相同的资源——仅按 wire 串
+    //     匹配将放行被禁资源）。上游转发不改写原始字节（判定与转发
+    //     解耦）。非法 % 序列/非 UTF-8 解码 → fail-closed 403
+    //     （malformed_path——审计 url_path 记原始串留证）。
+    let raw_path = req.uri().path();
+    let norm_path = match crate::filter::normalize_path(raw_path) {
+        Ok(n) => n,
+        Err(_) => {
+            crate::log_info!("server", "deny: malformed path container={container_id}");
+            let meta = ReqMeta {
+                container_id: &container_id,
+                domain: &domain,
+                method: req.method(),
+                uri: req.uri(),
+                target_ips: &None,
+            };
+            let entry = deny_entry(&ctx, &conn, &meta, Reason::MalformedPath, None);
+            return Ok(audit_deny(&entry, Reason::MalformedPath));
+        }
+    };
+
     // 2.5 目标 IP 预解析（2026-09-09：条件性激活——仅含 IP 条件的配置
     //     触发 DNS 解析，带缓存；失败 → dns_resolve_error fail-closed）。
     let target_ips: Arc<Vec<std::net::IpAddr>> = if fc.has_ip_condition() {
@@ -581,12 +606,14 @@ async fn handle_request(
 
     // 3. 求值（K3，2026-09-16 Decision 返回：ruleset 链式——prio 降序
     //    host 匹配 → binaryrules（deny/alert 即决策）→ targetrules
-    //    （首中即决策）→ default_policy；alert 标记随 Decision 携带）。
+    //    （首中即决策）→ default_policy；alert 标记随 Decision 携带；
+    //    2026-11 uri 维度两形式匹配——wire 原始 + 百分号全解码）。
     let decision = evaluate(
         &container_id,
         &domain,
         req.method().as_str(),
-        req.uri().path(),
+        raw_path,
+        &norm_path,
         conn.binary_path.as_deref(),
         &target_ips,
         target_port,

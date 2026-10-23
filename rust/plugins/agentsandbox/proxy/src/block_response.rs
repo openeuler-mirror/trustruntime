@@ -17,7 +17,7 @@
 //!
 //! | 类别 | reason | 状态码 |
 //! |---|---|---|
-//! | 策略拒绝 | whitelist/blacklist/default_policy/binary_not_found/inference_route | **403 Forbidden** |
+//! | 策略拒绝 | whitelist/blacklist/default_policy/binary_not_found/inference_route/malformed_path | **403 Forbidden** |
 //! | 目标出站失败 | target_tls_error/connection_refused/connection_timeout | **502 Bad Gateway** |
 //! | 配置/服务缺失 | config_not_found/group_id_not_found/log_write_error | **503 Service Unavailable** |
 //!
@@ -39,6 +39,7 @@ fn is_policy_rejection(reason: Reason) -> bool {
             | Reason::DefaultPolicy
             | Reason::BinaryNotFound
             | Reason::InferenceRoute
+            | Reason::MalformedPath
     )
 }
 

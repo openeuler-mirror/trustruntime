@@ -47,8 +47,9 @@ pub enum Action {
 /// not_found）、证书（ca/cert_error）、审计（log_write_error）、目标出站三类
 ///（target_tls_error/connection_refused/connection_timeout）、binary 身份缺失
 ///（binary_not_found）、推理路由命中（inference_route——旁通过滤引擎的三态
-/// 决策均以此 reason 记审计）与目标 IP 预解析失败（dns_resolve_error——
-/// fail-closed，2026-09-09）。
+/// 决策均以此 reason 记审计）、目标 IP 预解析失败（dns_resolve_error——
+/// fail-closed，2026-09-09）与请求路径规范化失败（malformed_path——
+/// 百分号编码防绕过的 fail-closed 拒绝，2026-11）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
@@ -66,6 +67,7 @@ pub enum Reason {
     BinaryNotFound,
     InferenceRoute,
     DnsResolveError,
+    MalformedPath,
 }
 
 /// 规则动作（2026-09-16 结构重设计）：deny=黑名单阻断 / alert=黑名单
