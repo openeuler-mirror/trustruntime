@@ -53,6 +53,10 @@ pub struct RequestMeta<'a> {
     pub method: &'a str,
     /// 请求路径（可能含 query string——uri 匹配器内部剥离）。
     pub url_path: &'a str,
+    /// 请求路径的百分号全解码形式（[`crate::filter::normalize`]——
+    /// 已不含 query；解码产生的 `?`/`/` 为路径字面内容，不再切分）。
+    /// 与 `url_path` 相同 = 无编码请求（匹配器跳过第二形式）。
+    pub url_path_norm: &'a str,
     /// binary 二进制路径（resolver 连接级解析 Some / 未解析 None）。
     pub binary_path: Option<&'a str>,
     /// 目标 IP 集（请求域名经 DNS 预解析的全部 IP；空切片 = 未解析
@@ -142,7 +146,10 @@ impl DimensionMatcher for MethodMatcher {
 
 /// uri 维度匹配器（2026-09-05 统一 glob：单星任意位置——前缀 `/v1/*` /
 /// 后缀 `*.js` / 中间 `/one/box/*/v1`（`*` 任意序列含 `/` 与空串）；
-/// 匹配路径部分不含 query；大小写敏感）。
+/// 匹配路径部分不含 query；大小写敏感；2026-11 百分号编码防绕过——
+/// **两形式匹配**：规则 path 条件命中 = 命中原始 wire 路径或全解码
+/// 路径任一——防护源站按 RFC 3986 解码 `%6F` 等编码后路由到被禁资源
+/// 的旁路形态）。
 pub struct UriMatcher;
 
 impl DimensionMatcher for UriMatcher {
@@ -150,24 +157,41 @@ impl DimensionMatcher for UriMatcher {
         let Some(pattern) = cond else {
             return true;
         };
-        // 匹配对象为路径部分：自首个 '?' 截断 query string（TC-013）。
-        let path = req.url_path.split('?').next().unwrap_or("");
-        if pattern == "*" {
-            return true; // 裸 * = 全匹配（三维统一）。
+        // 形式一（原始 wire）：自首个 '?' 截断 query string（TC-013）。
+        let raw_path = req.url_path.split('?').next().unwrap_or("");
+        if path_pattern_matches(pattern, raw_path) {
+            return true;
         }
-        if let Some(prefix) = pattern.strip_suffix('*') {
-            // 前缀模式 /v1/*：path 以 /v1/ 开头（星号前含分隔符）。
-            path.starts_with(prefix)
-        } else if let Some(suffix) = pattern.strip_prefix('*') {
-            // 后缀模式 *.js：path 以 .js 结尾。
-            path.ends_with(suffix)
-        } else if pattern.contains('*') {
-            // 中间星 /one/box/*/v1：glob（cs）。
-            glob::glob_match(pattern, path, false)
-        } else {
-            // 裸值：精确全等。
-            path == pattern
+        // 形式二（全解码视图，2026-11 百分号编码防绕过）：已不含
+        // query（解码视图的 '?' 为路径字面内容——不再切分）；与原始
+        // 相同（无编码请求）时跳过，零额外开销。
+        if req.url_path_norm != req.url_path
+            && path_pattern_matches(pattern, req.url_path_norm)
+        {
+            return true;
         }
+        false
+    }
+}
+
+/// 单条 path 模式对单个路径形式的匹配（前缀/后缀/中间星 glob/精确
+/// 全等——原 UriMatcher 主体，两形式各自调用）。
+fn path_pattern_matches(pattern: &str, path: &str) -> bool {
+    if pattern == "*" {
+        return true; // 裸 * = 全匹配（三维统一）。
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        // 前缀模式 /v1/*：path 以 /v1/ 开头（星号前含分隔符）。
+        path.starts_with(prefix)
+    } else if let Some(suffix) = pattern.strip_prefix('*') {
+        // 后缀模式 *.js：path 以 .js 结尾。
+        path.ends_with(suffix)
+    } else if pattern.contains('*') {
+        // 中间星 /one/box/*/v1：glob（cs）。
+        glob::glob_match(pattern, path, false)
+    } else {
+        // 裸值：精确全等。
+        path == pattern
     }
 }
 
@@ -266,6 +290,8 @@ mod tests {
             domain,
             method,
             url_path,
+            // 无编码请求：规范化形式与原始相同（匹配器单形式快路径）。
+            url_path_norm: url_path,
             binary_path: binary,
             target_ips: &[],
             target_port: 443,
@@ -278,6 +304,7 @@ mod tests {
             domain: "a.com",
             method: "GET",
             url_path: "/",
+            url_path_norm: "/",
             binary_path: None,
             target_ips: ips,
             target_port: port,
@@ -424,6 +451,56 @@ mod tests {
         }
         // 未声明维度：全匹配。
         assert!(m.matches(&req("a.com", "GET", "/anything", None), None));
+    }
+
+    // TC4b（2026-11 百分号编码防绕过）：两形式匹配——规则 path 条件
+    // 命中原始 wire 形式或全解码形式任一（源站 RFC 3986 解码语义下
+    // 编码路径与明文路径路由到同一资源——仅按 wire 串匹配即旁路）。
+    #[test]
+    fn tc4b_two_form_percent_decoding() {
+        let m = UriMatcher;
+        // 两形式请求构造（raw=wire 原文，norm=全解码视图）。
+        let req2 = |raw: &'static str, norm: &'static str| RequestMeta {
+            domain: "a.com",
+            method: "GET",
+            url_path: raw,
+            url_path_norm: norm,
+            binary_path: None,
+            target_ips: &[],
+            target_port: 443,
+        };
+
+        // 字母编码（%62='b'）：解码形式命中 deny 模式。
+        assert!(m.matches(&req2("/%62blocked", "/blocked"), Some("/blocked")));
+        // 斜杠编码（%2F='/'）：解码形式命中前缀模式。
+        assert!(m.matches(&req2("/v1%2Fsecret", "/v1/secret"), Some("/v1/*")));
+        assert!(m.matches(&req2("/v1%2Fsecret", "/v1/secret"), Some("*secret")));
+        // 多处编码混合（%6F='o'、%65='e'）。
+        assert!(m.matches(
+            &req2("/%6Fpen%65uler/tr", "/openeuler/tr"),
+            Some("*openeuler/tr")
+        ));
+        // 后缀模式：解码形式命中（%6A='j' → .js）。
+        assert!(m.matches(&req2("/x.%6As", "/x.js"), Some("*.js")));
+        // 中间星 glob：解码形式命中。
+        assert!(m.matches(
+            &req2("/one/%62ox/a/v1", "/one/box/a/v1"),
+            Some("/one/box/*/v1")
+        ));
+        // 中文（UTF-8 多字节解码）与含中文模式匹配。
+        assert!(m.matches(&req2("/%E4%B8%AD", "/中"), Some("/中")));
+
+        // 双重编码（解一层得字面 %62）：两形式均不命中（与源站单层
+        // 解码一致——源站路由到字面路径，非被禁资源）。
+        assert!(!m.matches(&req2("/%2562locked", "/%62locked"), Some("/blocked")));
+        // 无关路径：两形式均不命中。
+        assert!(!m.matches(&req2("/other", "/other"), Some("/blocked")));
+        // 无编码请求（norm==raw）：单形式语义（回归——原 TC4 行为不变）。
+        assert!(!m.matches(&req2("/blocked", "/blocked"), Some("/v1/*")));
+        assert!(m.matches(&req2("/blocked", "/blocked"), Some("/blocked")));
+        // raw 含 query（截断后不命中）而 norm 无 query 命中：解码视图
+        // 以 path 部分为基准，query 不参与第二形式。
+        assert!(m.matches(&req2("/%62locked?q=1", "/blocked"), Some("/blocked")));
     }
 
     // method 维度语义（精确 / `*` / 未声明 / 单星任意位置；大小写敏感全等）。

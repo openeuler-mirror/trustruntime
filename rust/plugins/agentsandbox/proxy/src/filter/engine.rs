@@ -57,14 +57,18 @@ static TARGET_IP: IpMatcher = IpMatcher;
 /// 规则求值（K3，2026-09-16 起 [`Decision`] 返回）。
 ///
 /// `group_id` 不参与匹配（契约锚点）；`url_path` 可含 query（uri 匹配器
-/// 内部剥离）；`target_ips` 为 DNS 预解析结果（仅 host.type=ip 规则集
-/// 消费）；`target_port` 当前不参与匹配（port 预留）。
+/// 内部剥离）；`url_path_norm` 为 `url_path` 的百分号全解码形式
+///（[`crate::filter::normalize`]，2026-11 百分号编码防绕过——uri 维度
+/// 两形式匹配；无编码请求两形式相同）；`target_ips` 为 DNS 预解析结果
+///（仅 host.type=ip 规则集消费）；`target_port` 当前不参与匹配
+///（port 预留）。
 #[allow(clippy::too_many_arguments)] // K3 契约平铺签名（维度演进追加）。
 pub fn evaluate(
     group_id: &str,
     domain: &str,
     method: &str,
     url_path: &str,
+    url_path_norm: &str,
     binary_path: Option<&str>,
     target_ips: &[std::net::IpAddr],
     target_port: u16,
@@ -77,6 +81,7 @@ pub fn evaluate(
         domain,
         method,
         url_path,
+        url_path_norm,
         binary_path,
         target_ips,
         target_port,
@@ -288,7 +293,7 @@ mod tests {
     }
 
     fn eval(domain: &str, method: &str, path: &str, fc: &FilterConfig) -> Decision {
-        evaluate("g", domain, method, path, None, &[], 443, fc)
+        evaluate("g", domain, method, path, path, None, &[], 443, fc)
     }
 
     // TC1：prio 降序链式——高优先级规则集先决策；未命中回退低优先级。
@@ -357,16 +362,16 @@ mod tests {
         let hit = ["10.1.2.3".parse().unwrap()];
         let miss = ["192.168.1.1".parse().unwrap()];
         assert_eq!(
-            evaluate("g", "cdn.com", "GET", "/", None, &hit, 443, &conf).reason,
+            evaluate("g", "cdn.com", "GET", "/", "/", None, &hit, 443, &conf).reason,
             Reason::BlacklistMatch
         );
         assert_eq!(
-            evaluate("g", "cdn.com", "GET", "/", None, &miss, 443, &conf).reason,
+            evaluate("g", "cdn.com", "GET", "/", "/", None, &miss, 443, &conf).reason,
             Reason::DefaultPolicy
         );
         // 空 IP 集（未解析）：ip 规则集不命中。
         assert_eq!(
-            evaluate("g", "cdn.com", "GET", "/", None, &[], 443, &conf).reason,
+            evaluate("g", "cdn.com", "GET", "/", "/", None, &[], 443, &conf).reason,
             Reason::DefaultPolicy
         );
     }
@@ -508,7 +513,7 @@ mod tests {
         let conf = fc(Policy::Deny, vec![rs]);
         // binary deny 命中（优先于 target allow）。
         assert_eq!(
-            evaluate("g", "a.com", "GET", "/", Some("/usr/bin/wget"), &[], 443, &conf),
+            evaluate("g", "a.com", "GET", "/", "/", Some("/usr/bin/wget"), &[], 443, &conf),
             Decision {
                 rule_id: None,
                 action: Action::Deny,
@@ -518,7 +523,7 @@ mod tests {
         );
         // binary alert 命中（放行 + 告警）。
         assert_eq!(
-            evaluate("g", "a.com", "GET", "/", Some("/usr/bin/curl"), &[], 443, &conf),
+            evaluate("g", "a.com", "GET", "/", "/", Some("/usr/bin/curl"), &[], 443, &conf),
             Decision {
                 rule_id: None,
                 action: Action::Allow,
@@ -528,7 +533,7 @@ mod tests {
         );
         // binary allow（透传）→ target allow 决策。
         assert_eq!(
-            evaluate("g", "a.com", "GET", "/", Some("/usr/bin/python3"), &[], 443, &conf),
+            evaluate("g", "a.com", "GET", "/", "/", Some("/usr/bin/python3"), &[], 443, &conf),
             Decision {
                 rule_id: None,
                 action: Action::Allow,
@@ -586,7 +591,7 @@ mod tests {
         let conf = fc(Policy::Deny, vec![rs]);
         for port in [443u16, 80, 8843] {
             assert_eq!(
-                evaluate("g", "a.com", "GET", "/", None, &[], port, &conf).action,
+                evaluate("g", "a.com", "GET", "/", "/", None, &[], port, &conf).action,
                 Action::Allow,
                 "port={port} 应命中（预留不参与匹配）"
             );
@@ -620,5 +625,106 @@ mod tests {
         assert_eq!(d.action, Action::Deny);
         assert_eq!(d.reason, Reason::BlacklistMatch);
         assert_eq!(d.rule_id, None);
+    }
+
+    // TC11（2026-11 百分号编码防绕过）：两形式求值——deny 规则经解码
+    // 形式命中；双重编码（解一层字面）不命中（与源站单层解码一致）。
+    #[test]
+    fn tc11_percent_encoded_bypass_blocked() {
+        let _serial = crate::logging::testing::serial_guard();
+        // 镜像手工用例：block `*openeuler/trustruntime`，其余 allow。
+        let conf = fc(
+            Policy::Allow,
+            vec![mk_host_ruleset(
+                "atomgit.com",
+                200,
+                vec![
+                    t("POST", "*openeuler/trustruntime", RuleAction::Deny),
+                    t("*", "*", RuleAction::Allow),
+                ],
+            )],
+        );
+        // C1 基线：明文路径命中 deny。
+        let d = evaluate(
+            "g",
+            "atomgit.com",
+            "POST",
+            "/openeuler/trustruntime",
+            "/openeuler/trustruntime",
+            None,
+            &[],
+            443,
+            &conf,
+        );
+        assert_eq!(d.action, Action::Deny);
+        assert_eq!(d.reason, Reason::BlacklistMatch);
+        // C2 字母编码（%6F='o'）：解码形式命中 deny——绕过封堵锚点。
+        let d = evaluate(
+            "g",
+            "atomgit.com",
+            "POST",
+            "/%6Fpeneuler/trustruntime",
+            "/openeuler/trustruntime",
+            None,
+            &[],
+            443,
+            &conf,
+        );
+        assert_eq!(d.action, Action::Deny);
+        assert_eq!(d.reason, Reason::BlacklistMatch);
+        // C3 斜杠编码（%2F='/'）：解码形式命中 deny。
+        let d = evaluate(
+            "g",
+            "atomgit.com",
+            "POST",
+            "/openeuler%2Ftrustruntime",
+            "/openeuler/trustruntime",
+            None,
+            &[],
+            443,
+            &conf,
+        );
+        assert_eq!(d.action, Action::Deny);
+        // C4 混合编码（%65='e'）。
+        let d = evaluate(
+            "g",
+            "atomgit.com",
+            "POST",
+            "/open%65uler/trustruntime",
+            "/openeuler/trustruntime",
+            None,
+            &[],
+            443,
+            &conf,
+        );
+        assert_eq!(d.action, Action::Deny);
+        // C6 双重编码（解一层得字面 %6F——源站亦单层解码，路由到字面
+        // 路径而非被禁资源）：两形式均不命中 → allow 规则放行。
+        let d = evaluate(
+            "g",
+            "atomgit.com",
+            "POST",
+            "/%256Fpeneuler/trustruntime",
+            "/%6Fpeneuler/trustruntime",
+            None,
+            &[],
+            443,
+            &conf,
+        );
+        assert_eq!(d.action, Action::Allow);
+        assert_eq!(d.reason, Reason::WhitelistMatch);
+        // C7 query 后缀：raw 截 query 后命中 deny（负对照）。
+        let d = evaluate(
+            "g",
+            "atomgit.com",
+            "POST",
+            "/openeuler/trustruntime?x=1",
+            "/openeuler/trustruntime",
+            None,
+            &[],
+            443,
+            &conf,
+        );
+        assert_eq!(d.action, Action::Deny);
     }
 }

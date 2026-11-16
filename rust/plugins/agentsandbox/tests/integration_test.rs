@@ -156,7 +156,7 @@ fn test_parse_security_policy() {
 fn test_filter_engine_high_prio_ruleset_wins() {
     let fc = to_proxy_fc(&parse_proxy_policy(SAMPLE_TOML).unwrap());
     // *.internal.com 命中 block-internal(300) deny。
-    let d = evaluate("c-001", "malicious.internal.com", "DELETE", "/admin", None, &[], 443, &fc);
+    let d = evaluate("c-001", "malicious.internal.com", "DELETE", "/admin", "/admin", None, &[], 443, &fc);
     assert_eq!(d.action, Action::Deny);
     assert_eq!(d.reason, Reason::BlacklistMatch);
 }
@@ -164,7 +164,7 @@ fn test_filter_engine_high_prio_ruleset_wins() {
 #[test]
 fn test_filter_engine_whitelist_match() {
     let fc = to_proxy_fc(&parse_proxy_policy(SAMPLE_TOML).unwrap());
-    let d = evaluate("c-001", "api.example.com", "POST", "/v1/chat", None, &[], 443, &fc);
+    let d = evaluate("c-001", "api.example.com", "POST", "/v1/chat", "/v1/chat", None, &[], 443, &fc);
     assert_eq!(d.action, Action::Allow);
     assert_eq!(d.reason, Reason::WhitelistMatch);
 }
@@ -174,7 +174,7 @@ fn test_filter_engine_prio_overrides_lower() {
     let fc = to_proxy_fc(&parse_proxy_policy(SAMPLE_TOML).unwrap());
     // api.example.com DELETE：高 prio block-example-delete(200) 先于
     // allow-example(100)——deny 决策（prio 序链式）。
-    let d = evaluate("c-001", "api.example.com", "DELETE", "/admin/x", None, &[], 443, &fc);
+    let d = evaluate("c-001", "api.example.com", "DELETE", "/admin/x", "/admin/x", None, &[], 443, &fc);
     assert_eq!(d.action, Action::Deny);
     assert_eq!(d.reason, Reason::BlacklistMatch);
 }
@@ -183,7 +183,7 @@ fn test_filter_engine_prio_overrides_lower() {
 fn test_filter_engine_default_policy_deny() {
     let fc = to_proxy_fc(&parse_proxy_policy(SAMPLE_TOML).unwrap());
     // 无规则集命中 → default_policy=deny。
-    let d = evaluate("c-001", "neutral.example.org", "GET", "/", None, &[], 443, &fc);
+    let d = evaluate("c-001", "neutral.example.org", "GET", "/", "/", None, &[], 443, &fc);
     assert_eq!(d.action, Action::Deny);
     assert_eq!(d.reason, Reason::DefaultPolicy);
 }
@@ -217,7 +217,7 @@ port = 8843
 
     // alert 求值语义：无命中 → 放行 + alert 标记（Decision 携带）。
     let proxy_fc = to_proxy_fc(&fc);
-    let d = evaluate("c-001", "neutral.example.org", "GET", "/", None, &[], 443, &proxy_fc);
+    let d = evaluate("c-001", "neutral.example.org", "GET", "/", "/", None, &[], 443, &proxy_fc);
     assert_eq!(d.action, Action::Allow);
     assert_eq!(d.reason, Reason::DefaultPolicy);
     assert!(d.alert);
