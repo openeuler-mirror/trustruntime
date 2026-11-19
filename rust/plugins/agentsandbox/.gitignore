@@ -1,0 +1,11 @@
+# E2E 防护网相关（tests crate 编排产物与约定不入库项）
+
+# stub controller 构建产物（CLANG=不存在路径 → 空字节码，机制见
+# integration_tests/src/harness/orchestrator.rs 头注释）
+/target-stub/
+
+# BTF dump 生成物（security/src/bpf/Makefile 现场生成，体积大）
+security/src/bpf/vmlinux.h
+
+# 过程文档目录
+docs/

@@ -8,6 +8,7 @@ members = [
     "proxy",
     "proxy_proc",
     "security",
+    "integration_tests",
 ]
 resolver = "2"
 
