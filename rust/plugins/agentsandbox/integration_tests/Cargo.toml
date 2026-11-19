@@ -1,0 +1,27 @@
+[package]
+name = "agentsandbox-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agentsandbox-config = { workspace = true }
+agentsandbox-controller = { path = "../controller" }
+# 不作库依赖 agentsandbox-proxy / agentsandbox-proxy-proc：proxy_proc 以真二进制
+# 进程编排（src/harness/proxyd.rs），场景经 UDS/TCP 与其交互——进程级隔离正是
+# 被测形态。测试 crate 只作库依赖 config/log/security/controller。
+agentsandbox-log = { workspace = true }
+agentsandbox-security = { workspace = true }
+libc = { workspace = true }
+# registration 帧与响应的 serde 派生（与业务 crate 共享 ContainerId 契约）
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Policy builder 生成 TOML 配置文件（场景 given 列）
+toml = { workspace = true }
+# certlab/chaos：PKI 实验室与 TLS 上游目标（proxy/tests/common TestPki 同构）
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+# 场景临时目录（TempDir 自清理）
+tempfile = { workspace = true }
