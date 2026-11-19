@@ -359,4 +359,53 @@ mod tests {
             "hot_rewrite 后应为 allow_direct 内容"
         );
     }
+
+    /// parser 契约负例回环：proxy 侧 targetrules/binaryrules 的 "block"
+    /// 是 deny 的动作别名——必须可解析且字符串原样保留。builder 只产
+    /// deny/alert/allow，别名路径只能用裸 TOML 锁（旧 tests/ 集成测试的
+    /// 锁定点，删除后由本用例接手）。
+    #[test]
+    fn parser_accepts_block_action_alias_and_binaryrules() {
+        let toml = r#"
+version = 1
+[proxy]
+default_policy = "deny"
+policy_change_strategy = "drain"
+[[proxy.ruleset]]
+name = "alias-block"
+host = { type = "host", context = "evil.example.com", prio = 10 }
+targetrules = [
+  { method = "*", path = "*", action = "block" },
+]
+binaryrules = [
+  { path = "*", action = "block" },
+]
+"#;
+        let fc = parse_proxy_policy(toml).expect("block 别名必须可解析");
+        assert_eq!(fc.rule_list[0].targetrules[0].action, "block");
+        assert_eq!(fc.rule_list[0].binaryrules[0].action, "block");
+    }
+
+    /// parser 契约负例回环：default_policy 值域仅 allow/deny/alert，
+    /// "warn" 必须在值域校验处被拒绝（TypeMismatch），而非 TOML 语法层
+    /// ——断言变体是为杜绝"缺必填字段导致 is_err 假绿"（version 必填，
+    /// 漏写会让本用例在语法层就红，值域路径反而没被锁住）。
+    #[test]
+    fn parser_rejects_invalid_default_policy_value() {
+        let toml = r#"
+version = 1
+[proxy]
+default_policy = "warn"
+policy_change_strategy = "drain"
+[[proxy.ruleset]]
+name = "x"
+host = { type = "host", context = "a.com", prio = 1 }
+"#;
+        match parse_proxy_policy(toml) {
+            Err(agentsandbox_config::ParseError::TypeMismatch { .. }) => {}
+            other => panic!(
+                "default_policy=\"warn\" 应因值域被拒（TypeMismatch），实测 {other:?}"
+            ),
+        }
+    }
 }
