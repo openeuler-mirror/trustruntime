@@ -43,7 +43,7 @@ pub use model::{
 pub use cert::{parse_ca, CertCache, CertIssuer, CertService, ParsedCa};
 pub use registry::{Registry, Resolver};
 pub use facade::{
-    proxy_init, register_binary_resolver, register_log_sink, remove_container_policy,
+    proxy_init, register_identity_resolver, register_log_sink, remove_container_policy,
     set_api_key, set_container_ca, set_container_config,
 };
 pub use facade::ProxyInitError;

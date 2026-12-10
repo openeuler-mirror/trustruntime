@@ -9,7 +9,7 @@
 //! 场景表（#4/#6 语义存疑：锁定当前行为，取舍待 owner 拍板）：
 //! | # | 场景 | 断言面 |
 //! |---|---|---|
-//! | 1 | 注册链 | refresh_policy 帧到 proxy：container_id + filter_config + request_id 形态 |
+//! | 1 | 注册链 | refresh_policy 帧到 proxy：policy_key + filter_config + request_id 形态 |
 //! | 2 | 反注册链 | remove_container 帧 + request_id 形态；security-only 注册不发帧 |
 //! | 3 | 热更链 | mtime 轮询（2s）→ 新 filter_config 帧 |
 //! | 4 | 热更删 [security] 段 |proxy 链路照发、无 eBPF 刷新输出（sp=None 静默跳过） |
@@ -119,7 +119,7 @@ impl Rig {
     }
 }
 
-/// #1 注册链：refresh_policy 帧必须携带 container_id + filter_config，
+/// #1 注册链：refresh_policy 帧必须携带 policy_key + filter_config，
 /// request_id 形态 "config-{cid}-{millis}"（management.rs 现状）。
 #[test]
 fn register_chain_delivers_filter_config_to_proxy() {
@@ -146,7 +146,7 @@ fn register_chain_delivers_filter_config_to_proxy() {
     );
     let frames = rig.frames();
     assert_eq!(frames[0]["msg_type"], "refresh_policy");
-    assert_eq!(frames[0]["payload"]["container_id"]["cgroup_id"], 12345);
+    assert_eq!(frames[0]["payload"]["policy_key"]["cgroup_id"], 12345);
     assert_eq!(
         frames[0]["payload"]["filter_config"]["default_policy"],
         "deny"
@@ -188,7 +188,7 @@ fn unregister_chain_sends_remove_container() {
     );
     let frames = rig.frames();
     assert_eq!(frames[0]["msg_type"], "remove_container");
-    assert_eq!(frames[0]["payload"]["container_id"]["cgroup_id"], 777);
+    assert_eq!(frames[0]["payload"]["policy_key"]["cgroup_id"], 777);
     let rid = frames[0]["request_id"].as_str().unwrap_or("");
     assert!(
         rid.starts_with("remove-777-"),
@@ -230,7 +230,7 @@ fn hot_update_pushes_new_filter_config() {
     let frames = rig.frames();
     let new_frame = &frames[baseline];
     assert_eq!(new_frame["msg_type"], "refresh_policy");
-    assert_eq!(new_frame["payload"]["container_id"]["cgroup_id"], 42);
+    assert_eq!(new_frame["payload"]["policy_key"]["cgroup_id"], 42);
     assert_eq!(
         new_frame["payload"]["filter_config"]["default_policy"],
         "deny"

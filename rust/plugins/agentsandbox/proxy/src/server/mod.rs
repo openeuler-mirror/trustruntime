@@ -22,7 +22,7 @@
 //!
 //! ```text
 //! accept（Semaphore(16) 并发上限）→ 连接身份解析（resolver 回调：
-//!   source/target/protocol → container_id + binary_path，连接级缓存）
+//!   source/target/protocol → policy_key + binary_path，连接级缓存）
 //!   → 首字节嗅探 → MITM TLS 终止（SNI 捕获/动态证书/ALPN[h2,http/1.1]）
 //!   → hyper auto server → 每请求/每流：
 //!   域名解析（TLS=SNI / 明文=Host 头）
@@ -60,7 +60,7 @@
 //! URI 归一化：authority-form 空 path → "/"（求值/审计/匹配的 path
 //! 语义与 origin-form 一致）。
 //!
-//! 身份解析失败（未注册回调/None/container_id 空）：container_id 占位
+//! 身份解析失败（未注册回调/None/policy_key 空）：policy_key 占位
 //! "-"——下游查表 miss fail-closed（配置 503 / TLS CA 拒握手）；规则含
 //! binary 条件且 binary_path 未解析 → binary_not_found。
 //!
@@ -110,9 +110,9 @@ fn box_body(resp: Response<Full<bytes::Bytes>>) -> Response<B> {
 
 /// serve 运行上下文（进程内共享单份；构造于 facade/runtime 装配层）。
 pub struct ServeContext {
-    /// 注册面（容器键控配置 / CA / 身份解析回调取用）。
+    /// 注册面（策略键控配置 / CA / 身份解析回调取用）。
     pub registry: Arc<Registry>,
-    /// 容器键控证书服务持有器（MITM 动态供证——按连接容器取）。
+    /// 策略键控证书服务持有器（MITM 动态供证——按连接 policy_key 取）。
     pub cert_services: Arc<crate::cert::ContainerCertServices>,
     /// 目标出站连接器（ALPN 按连接传入）。
     pub connector: Arc<TargetConnector>,
@@ -215,18 +215,18 @@ pub async fn serve(listener: TcpListener, ctx: Arc<ServeContext>) {
     }
 }
 
-/// 连接身份解析（resolver 回调：source/target/protocol → 容器 + 二进制
+/// 连接身份解析（resolver 回调：source/target/protocol → policy_key + 二进制
 /// 路径；**每连接一次**，结果连接级缓存）。
 ///
-/// 未注册回调 / 返回 None / container_id 空串 → 未解析占位
-/// （container_id `"-"`、binary_path None）——fail-closed 由下游查表
+/// 未注册回调 / 返回 None / policy_key 空串 → 未解析占位
+/// （policy_key `"-"`、binary_path None）——fail-closed 由下游查表
 /// miss 承接：配置 503 / TLS CA 缺失拒握手 / binary_not_found。
 fn resolve_identity(
     ctx: &ServeContext,
     peer: SocketAddr,
     local: SocketAddr,
 ) -> (String, Option<String>) {
-    let Some(resolver) = ctx.registry.binary_resolver() else {
+    let Some(resolver) = ctx.registry.identity_resolver() else {
         crate::log_warn!(
             "server",
             "identity resolve: no resolver registered (peer={peer}, local={local}, proto=tcp)"
@@ -235,19 +235,19 @@ fn resolve_identity(
     };
     let out = resolver(peer, local, Protocol::Tcp);
     let resolved = match out {
-        Some(out) if !out.container_id.is_empty() => {
+        Some(out) if !out.policy_key.is_empty() => {
             let binary_path = if out.binary_path.is_empty() {
                 None
             } else {
                 Some(out.binary_path)
             };
-            (out.container_id, binary_path)
+            (out.policy_key, binary_path)
         }
         _ => (group_id_stub(), None),
     };
     crate::log_debug!(
         "server",
-        "identity resolve: peer={peer} local={local} proto=tcp -> container={} binary={:?}",
+        "identity resolve: peer={peer} local={local} proto=tcp -> policy_key={} binary={:?}",
         resolved.0,
         resolved.1
     );
@@ -293,8 +293,8 @@ async fn serve_connection(
 ) {
     let timeout = ctx.connector.timeout();
     // 连接级身份解析（resolver 回调一次；结果连接级缓存）。
-    let (container_id, binary_path) = resolve_identity(&ctx, peer, local);
-    if container_id == group_id_stub() {
+    let (policy_key, binary_path) = resolve_identity(&ctx, peer, local);
+    if policy_key == group_id_stub() {
         crate::log_warn!(
             "server",
             "connection identity unresolved; fail-closed downstream"
@@ -305,7 +305,7 @@ async fn serve_connection(
         Some(SniffedProtocol::Http) => {
             // 明文 HTTP：CA 仅 MITM 需要——未注入照常服务（2026-09-01
             // 决策 3）；TCP 流直接交 hyper（无 ALPN → h1）。
-            serve_plaintext(tcp, peer, container_id, binary_path, ctx).await;
+            serve_plaintext(tcp, peer, policy_key, binary_path, ctx).await;
             return;
         }
         Some(SniffedProtocol::Tls) => { /* 落入下方 TLS 路径 */ }
@@ -314,7 +314,7 @@ async fn serve_connection(
             return;
         }
     }
-    serve_tls(tcp, peer, container_id, binary_path, ctx).await;
+    serve_tls(tcp, peer, policy_key, binary_path, ctx).await;
 }
 
 /// 明文 HTTP 连接服务：TCP 流直接交 hyper auto（h1；h2c 不支持——
@@ -322,16 +322,16 @@ async fn serve_connection(
 async fn serve_plaintext(
     tcp: tokio::net::TcpStream,
     peer: SocketAddr,
-    container_id: String,
+    policy_key: String,
     binary_path: Option<String>,
     ctx: Arc<ServeContext>,
 ) {
     crate::log_info!(
         "server",
-        "plaintext http connection: container={container_id}"
+        "plaintext http connection: policy_key={policy_key}"
     );
     let conn_ctx = Arc::new(ConnContext {
-        container_id,
+        policy_key,
         binary_path,
         sni: None,
         plaintext: true,
@@ -344,20 +344,20 @@ async fn serve_plaintext(
 async fn serve_tls(
     tcp: tokio::net::TcpStream,
     peer: SocketAddr,
-    container_id: String,
+    policy_key: String,
     binary_path: Option<String>,
     ctx: Arc<ServeContext>,
 ) {
     // 前置：该容器 CA 未设置 → TLS 流量 fail-closed（ca_error——TLS 未
     // 建立，无 HTTP 响应可发，仅日志关连接）。
-    if ctx.cert_services.service_for(&container_id).is_none() {
+    if ctx.cert_services.service_for(&policy_key).is_none() {
         crate::log_error!(
             "server",
-            "connection rejected: ca_error (container={container_id})"
+            "connection rejected: ca_error (policy_key={policy_key})"
         );
         return;
     }
-    mitm_serve_io(tcp, peer, container_id, binary_path, ctx).await;
+    mitm_serve_io(tcp, peer, policy_key, binary_path, ctx).await;
 }
 
 /// MITM TLS 服务核心（泛型 IO——透明路径 TcpStream 与显式 CONNECT 隧道
@@ -370,7 +370,7 @@ async fn serve_tls(
 async fn mitm_serve_io<I>(
     io: I,
     peer: SocketAddr,
-    container_id: String,
+    policy_key: String,
     binary_path: Option<String>,
     ctx: Arc<ServeContext>,
 ) where
@@ -378,10 +378,10 @@ async fn mitm_serve_io<I>(
 {
     let timeout = ctx.connector.timeout();
     // CA 查表（防御性——透明入口已查，CONNECT 入口已前置）。
-    let Some(cert_service) = ctx.cert_services.service_for(&container_id) else {
+    let Some(cert_service) = ctx.cert_services.service_for(&policy_key) else {
         crate::log_error!(
             "server",
-            "mitm io rejected: ca_error (container={container_id})"
+            "mitm io rejected: ca_error (policy_key={policy_key})"
         );
         return;
     };
@@ -419,7 +419,7 @@ async fn mitm_serve_io<I>(
 
     // 连接级上下文（每请求共享：SNI/对端/本地地址/身份缓存）。
     let conn_ctx = Arc::new(ConnContext {
-        container_id,
+        policy_key,
         binary_path,
         sni: Some(sni.clone()),
         plaintext: false,
@@ -460,9 +460,9 @@ where
 /// 每连接共享上下文（身份/SNI 按连接缓存——resolver 一次解析全连接
 /// 复用）。
 struct ConnContext {
-    /// 容器标识（连接级 resolver 解析；未解析占位 "-"——下游查表 miss
+    /// 策略键（连接级 resolver 解析；未解析占位 "-"——下游查表 miss
     /// fail-closed）。
-    container_id: String,
+    policy_key: String,
     /// 进程二进制路径（连接级 resolver 解析；None = 未解析——规则含
     /// binary 条件时 binary_not_found fail-closed）。
     binary_path: Option<String>,
@@ -525,10 +525,10 @@ async fn handle_request(
         return handle_inference(req, ctx, conn, domain, host_port).await;
     }
 
-    // 1. 容器配置快照（端点静态绑定 container_id；热更新天然生效：
-    //    每请求实时查表；未注册容器 → 503 拒绝——fail-closed）。
-    let container_id = conn.container_id.clone();
-    let Some(fc) = ctx.registry.config_for(&container_id) else {
+    // 1. 策略配置快照（连接解析 policy_key；热更新天然生效：
+    //    每请求实时查表；未注册 key → 503 拒绝——fail-closed）。
+    let policy_key = conn.policy_key.clone();
+    let Some(fc) = ctx.registry.config_for(&policy_key) else {
         return Ok(config_missing_response(&ctx, &conn, &req, &domain));
     };
 
@@ -536,7 +536,7 @@ async fn handle_request(
     //    规则含 binary 条件且未解析 → binary_not_found fail-closed）。
     if fc.has_binary_condition() && conn.binary_path.is_none() {
         let meta = ReqMeta {
-            container_id: &container_id,
+            policy_key: &policy_key,
             domain: &domain,
             method: req.method(),
             uri: req.uri(),
@@ -556,9 +556,9 @@ async fn handle_request(
     let norm_path = match crate::filter::normalize_path(raw_path) {
         Ok(n) => n,
         Err(_) => {
-            crate::log_info!("server", "deny: malformed path container={container_id}");
+            crate::log_info!("server", "deny: malformed path policy_key={policy_key}");
             let meta = ReqMeta {
-                container_id: &container_id,
+                policy_key: &policy_key,
                 domain: &domain,
                 method: req.method(),
                 uri: req.uri(),
@@ -577,7 +577,7 @@ async fn handle_request(
             None => {
                 crate::log_warn!("server", "dns resolve failed; blocked (fail-closed)");
                 let meta = ReqMeta {
-                    container_id: &container_id,
+                    policy_key: &policy_key,
                     domain: &domain,
                     method: req.method(),
                     uri: req.uri(),
@@ -609,7 +609,7 @@ async fn handle_request(
     //    （首中即决策）→ default_policy；alert 标记随 Decision 携带；
     //    2026-11 uri 维度两形式匹配——wire 原始 + 百分号全解码）。
     let decision = evaluate(
-        &container_id,
+        &policy_key,
         &domain,
         req.method().as_str(),
         raw_path,
@@ -627,15 +627,15 @@ async fn handle_request(
         // 2026-09-15）。
         crate::log_info!(
             "server",
-            "deny: host={} method={} path={} reason={:?} container={}",
+            "deny: host={} method={} path={} reason={:?} policy_key={}",
             domain,
             req.method(),
             req.uri().path(),
             reason,
-            container_id
+            policy_key
         );
         let meta = ReqMeta {
-            container_id: &container_id,
+            policy_key: &policy_key,
             domain: &domain,
             method: req.method(),
             uri: req.uri(),
@@ -654,7 +654,7 @@ async fn handle_request(
             ctx,
             conn,
             domain,
-            container_id,
+            policy_key,
             reason,
             alert,
             rule_id,
@@ -672,7 +672,7 @@ async fn handle_request(
             ctx,
             conn,
             domain,
-            container_id,
+            policy_key,
             reason,
             alert,
             rule_id,
@@ -694,7 +694,7 @@ async fn handle_request(
         ctx,
         conn,
         domain,
-        container_id,
+        policy_key,
         reason,
         alert,
         rule_id,
@@ -785,7 +785,7 @@ async fn handle_inference(
         return handle_inference_connect(req, ctx, conn, domain, host_port).await;
     }
     let timeout = ctx.connector.timeout();
-    let container_id = conn.container_id.clone();
+    let policy_key = conn.policy_key.clone();
     let (parts, incoming) = req.into_parts();
 
     // 1. body 全量缓冲（deadline 约束——慢客户端不得无限占用连接任务）。
@@ -853,14 +853,14 @@ async fn handle_inference(
     // 应用——经 forward_request 的 reason=inference_route 完成日志闭环）。
     crate::log_info!(
         "server",
-        "inference decision: result={} modifications={} container={} host={}",
+        "inference decision: result={} modifications={} policy_key={} host={}",
         match decision.result {
             InferenceResult::Forward => "forward",
             InferenceResult::Modified => "modified",
             InferenceResult::Block => "block",
         },
         decision.modifications.len(),
-        container_id,
+        policy_key,
         domain
     );
 
@@ -869,7 +869,7 @@ async fn handle_inference(
     let (headers, body) = match decision.result {
         InferenceResult::Block => {
             let meta = ReqMeta {
-                container_id: &container_id,
+                policy_key: &policy_key,
                 domain: &domain,
                 method: &parts.method,
                 uri: &parts.uri,
@@ -895,10 +895,10 @@ async fn handle_inference(
             // 内容——日志安全；全量内容观测见上方 debug 级）。
             crate::log_info!(
                 "server",
-                "inference modifications applied: entries={} body_len={} container={}",
+                "inference modifications applied: entries={} body_len={} policy_key={}",
                 decision.modifications.len(),
                 applied.1.len(),
-                container_id
+                policy_key
             );
             applied
         }
@@ -919,7 +919,7 @@ async fn handle_inference(
         ctx,
         conn,
         domain,
-        container_id,
+        policy_key,
         Reason::InferenceRoute,
         false,
         None,
@@ -946,7 +946,7 @@ async fn handle_inference_connect(
     domain: String,
     host_port: Option<u16>,
 ) -> Result<Response<B>, std::convert::Infallible> {
-    let container_id = conn.container_id.clone();
+    let policy_key = conn.policy_key.clone();
     // 元数据先行提取（on_upgrade 消耗请求——receiver 在其 extensions 中，
     // 重建实例无效；headers 克隆供裁决输入）。
     let method = req.method().clone();
@@ -973,19 +973,19 @@ async fn handle_inference_connect(
     // 裁决结果观测（info 级——release 可见；同主路径形态）。
     crate::log_info!(
         "server",
-        "inference decision (connect): result={} container={} host={}",
+        "inference decision (connect): result={} policy_key={} host={}",
         match decision.result {
             InferenceResult::Forward => "forward",
             InferenceResult::Modified => "modified",
             InferenceResult::Block => "block",
         },
-        container_id,
+        policy_key,
         domain
     );
 
     if decision.result == InferenceResult::Block {
         let meta = ReqMeta {
-            container_id: &container_id,
+            policy_key: &policy_key,
             domain: &domain,
             method: &method,
             uri: &uri,
@@ -1002,7 +1002,7 @@ async fn handle_inference_connect(
         ctx,
         conn,
         domain,
-        container_id,
+        policy_key,
         Reason::InferenceRoute,
         false,
         None,
@@ -1022,7 +1022,7 @@ async fn handle_connect(
     ctx: Arc<ServeContext>,
     conn: Arc<ConnContext>,
     domain: String,
-    container_id: String,
+    policy_key: String,
     reason: Reason,
     alert: bool,
     rule_id: Option<&str>,
@@ -1040,7 +1040,7 @@ async fn handle_connect(
         ctx,
         conn,
         domain,
-        container_id,
+        policy_key,
         reason,
         alert,
         rule_id,
@@ -1075,7 +1075,7 @@ async fn establish_connect_tunnel(
     ctx: Arc<ServeContext>,
     conn: Arc<ConnContext>,
     domain: String,
-    container_id: String,
+    policy_key: String,
     reason: Reason,
     alert: bool,
     rule_id: Option<&str>,
@@ -1084,7 +1084,7 @@ async fn establish_connect_tunnel(
 ) -> Result<Response<B>, std::convert::Infallible> {
     let timeout = ctx.connector.timeout();
     let meta = ReqMeta {
-        container_id: &container_id,
+        policy_key: &policy_key,
         domain: &domain,
         method: &method,
         uri: &uri,
@@ -1092,10 +1092,10 @@ async fn establish_connect_tunnel(
     };
 
     // 1. CA 前置（先于 200——缺失可回 403 + 审计）。
-    if ctx.cert_services.service_for(&container_id).is_none() {
+    if ctx.cert_services.service_for(&policy_key).is_none() {
         crate::log_error!(
             "server",
-            "connect rejected: ca_error (container={container_id})"
+            "connect rejected: ca_error (policy_key={policy_key})"
         );
         let entry = deny_entry(&ctx, &conn, &meta, Reason::CaError, rule_id);
         return Ok(audit_deny(&entry, Reason::CaError));
@@ -1144,7 +1144,7 @@ fn spawn_connect_tunnel(
             mitm_serve_io(
                 prefixed,
                 conn.peer,
-                conn.container_id.clone(),
+                conn.policy_key.clone(),
                 conn.binary_path.clone(),
                 ctx,
             )
@@ -1378,7 +1378,7 @@ async fn forward_request(
     ctx: Arc<ServeContext>,
     conn: Arc<ConnContext>,
     domain: String,
-    container_id: String,
+    policy_key: String,
     reason: Reason,
     alert: bool,
     rule_id: Option<&str>,
@@ -1388,7 +1388,7 @@ async fn forward_request(
     let timeout = ctx.connector.timeout();
     let (method, uri) = (req.method().clone(), req.uri().clone());
     let meta = ReqMeta {
-        container_id: &container_id,
+        policy_key: &policy_key,
         domain: &domain,
         method: &method,
         uri: &uri,
@@ -1406,11 +1406,11 @@ async fn forward_request(
         Err(e) => {
             crate::log_warn!(
                 "server",
-                "target connect failed: host={} port={} reason={:?} container={}",
+                "target connect failed: host={} port={} reason={:?} policy_key={}",
                 fwd_host,
                 fwd_port,
                 e.reason(),
-                container_id
+                policy_key
             );
             let entry = deny_entry(&ctx, &conn, &meta, e.reason(), rule_id);
             return Ok(audit_deny(&entry, e.reason()));
@@ -1426,10 +1426,10 @@ async fn forward_request(
             conn_handle.abort();
             crate::log_warn!(
                 "server",
-                "target send failed: host={} port={} container={}",
+                "target send failed: host={} port={} policy_key={}",
                 fwd_host,
                 fwd_port,
-                container_id
+                policy_key
             );
             return Ok(box_body(block_response(Reason::TargetTlsError)));
         }
@@ -1455,14 +1455,14 @@ async fn forward_request(
     // 2026-09-15）。
     crate::log_info!(
         "server",
-        "forward: host={} port={} method={} path={} status={} reason={:?} container={}",
+        "forward: host={} port={} method={} path={} status={} reason={:?} policy_key={}",
         fwd_host,
         fwd_port,
         method,
         uri.path(),
         status.as_u16(),
         reason,
-        container_id
+        policy_key
     );
 
     // 流式回传（body 透传——不缓冲不解析，审计不含响应体）。
@@ -1707,7 +1707,7 @@ async fn handle_upgrade(
     ctx: Arc<ServeContext>,
     conn: Arc<ConnContext>,
     domain: String,
-    container_id: String,
+    policy_key: String,
     reason: Reason,
     alert: bool,
     rule_id: Option<&str>,
@@ -1726,7 +1726,7 @@ async fn handle_upgrade(
         .collect();
     let client_upgrade = hyper::upgrade::on(req);
     let meta = ReqMeta {
-        container_id: &container_id,
+        policy_key: &policy_key,
         domain: &domain,
         method: &method,
         uri: &uri,
@@ -1741,11 +1741,11 @@ async fn handle_upgrade(
         Err(e) => {
             crate::log_warn!(
                 "server",
-                "upgrade target connect failed: host={} port={} reason={:?} container={}",
+                "upgrade target connect failed: host={} port={} reason={:?} policy_key={}",
                 up_host,
                 up_port,
                 e.reason(),
-                container_id
+                policy_key
             );
             let entry = deny_entry(&ctx, &conn, &meta, e.reason(), rule_id);
             return Ok(audit_deny(&entry, e.reason()));
@@ -1759,10 +1759,10 @@ async fn handle_upgrade(
     {
         crate::log_warn!(
             "server",
-            "upgrade target write failed: host={} port={} container={}",
+            "upgrade target write failed: host={} port={} policy_key={}",
             up_host,
             up_port,
-            container_id
+            policy_key
         );
         return Ok(box_body(block_response(Reason::TargetTlsError)));
     }
@@ -1771,10 +1771,10 @@ async fn handle_upgrade(
         Err(_) => {
             crate::log_warn!(
                 "server",
-                "upgrade target read failed: host={} port={} container={}",
+                "upgrade target read failed: host={} port={} policy_key={}",
                 up_host,
                 up_port,
-                container_id
+                policy_key
             );
             return Ok(box_body(block_response(Reason::TargetTlsError)));
         }
@@ -1941,7 +1941,7 @@ fn spawn_upgrade_tunnel<T>(
 #[allow(clippy::too_many_arguments)]
 fn build_entry(
     scenario: &str,
-    container_id: &str,
+    policy_key: &str,
     domain: &str,
     method: &Method,
     uri: &Uri,
@@ -1955,7 +1955,7 @@ fn build_entry(
 ) -> AuditLogEntry {
     AuditLogEntry {
         timestamp: crate::model::utc_now_millis(),
-        container_id: container_id.to_string(),
+        policy_key: policy_key.to_string(),
         scenario: scenario.to_string(),
         domain: domain.to_string(),
         url_path: uri.path().to_string(),
@@ -1974,7 +1974,7 @@ fn build_entry(
 
 /// 请求元数据摘要（审计条目组装的通用入参形态）。
 struct ReqMeta<'a> {
-    container_id: &'a str,
+    policy_key: &'a str,
     /// 求值/审计域名（TLS=SNI；明文=Host 头——见 [`resolve_host`]）。
     domain: &'a str,
     method: &'a Method,
@@ -1996,7 +1996,7 @@ fn deny_entry(
     let _ = conn;
     build_entry(
         ctx.scenario,
-        meta.container_id,
+        meta.policy_key,
         meta.domain,
         meta.method,
         meta.uri,
@@ -2027,7 +2027,7 @@ fn allow_entry(
 ) -> AuditLogEntry {
     build_entry(
         ctx.scenario,
-        meta.container_id,
+        meta.policy_key,
         meta.domain,
         meta.method,
         meta.uri,
@@ -2571,7 +2571,7 @@ mod tests {
         ));
         let ctx = ServeContext::new(registry, cert_services, connector);
         let conn = ConnContext {
-            container_id: "c-test".to_string(),
+            policy_key: "c-test".to_string(),
             binary_path: None,
             sni: Some("a.com".to_string()),
             plaintext: false,
@@ -2580,7 +2580,7 @@ mod tests {
         let method = Method::GET;
         let uri: Uri = "/x".parse().unwrap();
         let meta = ReqMeta {
-            container_id: "c-test",
+            policy_key: "c-test",
             domain: "a.com",
             method: &method,
             uri: &uri,
@@ -2636,14 +2636,14 @@ mod tests {
     #[test]
     fn resolve_host_from_host_header() {
         let conn_tls = |sni: &str| ConnContext {
-            container_id: "c-test".to_string(),
+            policy_key: "c-test".to_string(),
             binary_path: None,
             sni: Some(sni.to_string()),
             plaintext: false,
             peer: "127.0.0.1:9000".parse().unwrap(),
         };
         let conn_plain = || ConnContext {
-            container_id: "c-test".to_string(),
+            policy_key: "c-test".to_string(),
             binary_path: None,
             sni: None,
             plaintext: true,

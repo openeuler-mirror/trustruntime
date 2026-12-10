@@ -63,9 +63,9 @@ fn fc(whitelist_domain: &str) -> FilterConfig {
 }
 
 fn register_test_resolver(registry: &Registry) {
-    registry.register_binary_resolver(Arc::new(|_src, _dst, _proto| {
+    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
         Some(agentsandbox_proxy::model::ResolverOutput {
-            container_id: "c-test".to_string(),
+            policy_key: "c-test".to_string(),
             binary_path: "/usr/bin/e2e-bin".to_string(),
         })
     }));

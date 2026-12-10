@@ -11,7 +11,7 @@ pub fn create_ebpf_resolver(loader: Arc<EbpfLoader>) -> Resolver {
         let key = build_flow_key(source, target)?;
         let cgroup_id = loader.lookup_cgroup_by_flow(&key)?;
         Some(ResolverOutput {
-            container_id: ContainerId::new(cgroup_id).as_key(),
+            policy_key: ContainerId::new(cgroup_id).as_key(),
             binary_path: String::new(),
         })
     })

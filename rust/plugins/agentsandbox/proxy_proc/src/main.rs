@@ -17,7 +17,7 @@
 //!   同等过滤能力；客户端须信任容器 CA）；
 //! - **出站**：`http_proxy`/`https_proxy` 设置时经上游转发，未设直连。
 
-use agentsandbox_proxy::facade::{proxy_init, register_binary_resolver, register_log_sink};
+use agentsandbox_proxy::facade::{proxy_init, register_identity_resolver, register_log_sink};
 use agentsandbox_proxy::logging::{LogEvent, LogSinkError};
 use agentsandbox_proxy::model::{CaCert, ContainerEndpoint, InferenceRoute, ProxyConfig};
 use agentsandbox_proxy::registry::Resolver;
@@ -142,7 +142,7 @@ fn register_ebpf_resolver() -> anyhow::Result<()> {
         );
     }
     let resolver: Resolver = create_ebpf_resolver(loader);
-    register_binary_resolver(resolver);
+    register_identity_resolver(resolver);
     Ok(())
 }
 

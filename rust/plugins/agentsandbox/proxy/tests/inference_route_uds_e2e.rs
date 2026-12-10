@@ -309,9 +309,9 @@ fn spawn_uds_server() -> UdsServer {
 async fn spawn_proxy(target_port: u16) -> (u16, logging::testing::CaptureGuard) {
     let capture = logging::testing::install_capture();
     let registry = Arc::new(Registry::new());
-    registry.register_binary_resolver(Arc::new(|_src, _dst, _proto| {
+    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
         Some(agentsandbox_proxy::model::ResolverOutput {
-            container_id: "c-test".to_string(),
+            policy_key: "c-test".to_string(),
             binary_path: "/usr/bin/uds-bin".to_string(),
         })
     }));

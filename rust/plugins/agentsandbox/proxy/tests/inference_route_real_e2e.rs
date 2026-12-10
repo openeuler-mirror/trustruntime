@@ -211,9 +211,9 @@ async fn read_one_request(
 /// 装配推理路由 serve（真实默认 router——不注入；deny-all filter 证明旁通）。
 async fn spawn_proxy(routes: Vec<InferenceRoute>, target_port: u16) -> u16 {
     let registry = Arc::new(Registry::new());
-    registry.register_binary_resolver(Arc::new(|_src, _dst, _proto| {
+    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
         Some(agentsandbox_proxy::model::ResolverOutput {
-            container_id: "c-test".to_string(),
+            policy_key: "c-test".to_string(),
             binary_path: "/usr/bin/infer-bin".to_string(),
         })
     }));

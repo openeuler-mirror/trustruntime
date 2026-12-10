@@ -344,7 +344,7 @@ mod tests {
         AuditLogEntry {
             rule_id: None,
             timestamp: 1_787_708_579_123,
-            container_id: "c-test".to_string(),
+            policy_key: "c-test".to_string(),
             scenario: "lib".to_string(),
             domain: "api.example.com".to_string(),
             url_path: "/v1/chat".to_string(),

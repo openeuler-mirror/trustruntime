@@ -313,12 +313,12 @@ impl CertService {
     }
 }
 
-// ===== 容器键控 CA 持有层（2026-09-01 API 重设计：单容器实现 + 多容器扩展预留）=====
+// ===== 策略键控 CA 持有层（2026-09-01 API 重设计：单容器实现 + 多容器扩展预留）=====
 
-/// 按容器键控的证书服务持有器：每容器独立 `CertService`（独立 LRU 缓存
-/// 与 CA 代次——同 id 覆盖时仅影响该容器的缓存，容器间互不干扰）。
+/// 按 policy_key 键控的证书服务持有器：每 key 独立 `CertService`（独立 LRU 缓存
+/// 与 CA 代次——同 key 覆盖时仅影响该 key 的缓存，key 间互不干扰）。
 ///
-/// MITM 侧按连接所属容器的 `CertService` 动态供证（[`crate::mitm`]）。
+/// MITM 侧按连接所属 policy_key 的 `CertService` 动态供证（[`crate::mitm`]）。
 pub struct ContainerCertServices {
     services: std::sync::RwLock<HashMap<String, Arc<CertService>>>,
 }
@@ -339,26 +339,26 @@ impl ContainerCertServices {
 
     /// 设置容器 CA（校验经注入 validator 由 facade 完成；此处解析并
     /// 建/更新该容器的 `CertService`——解析失败即 `CaError::Invalid`）。
-    pub fn set_ca(&self, container_id: &str, ca: &crate::model::CaCert) -> Result<(), CaError> {
+    pub fn set_ca(&self, policy_key: &str, ca: &crate::model::CaCert) -> Result<(), CaError> {
         let parsed = parse_ca(&ca.cert_pem, &ca.key_pem)?;
         let mut services =
             crate::lock_util::recovered(self.services.write(), "container cert services");
         // 已有服务：set_ca 覆盖（清该容器缓存）；无：新建。
-        match services.get(container_id) {
+        match services.get(policy_key) {
             Some(existing) => existing.set_ca(parsed),
             None => {
                 let service = Arc::new(CertService::new(1024));
                 service.set_ca(parsed);
-                services.insert(container_id.to_string(), service);
+                services.insert(policy_key.to_string(), service);
             }
         }
         Ok(())
     }
 
     /// 取容器证书服务（未设置 CA 的容器返回 None——调用方 fail-closed）。
-    pub fn service_for(&self, container_id: &str) -> Option<Arc<CertService>> {
+    pub fn service_for(&self, policy_key: &str) -> Option<Arc<CertService>> {
         let services = crate::lock_util::recovered(self.services.read(), "container cert services");
-        services.get(container_id).cloned()
+        services.get(policy_key).cloned()
     }
 }
 
@@ -382,7 +382,7 @@ mod container_tests {
         }
     }
 
-    // 容器键控：设置后可取服务、覆盖生效、未设置容器为 None。
+    // 策略键控：设置后可取服务、覆盖生效、未设置 key 为 None。
     #[test]
     fn container_keyed_services() {
         let holder = ContainerCertServices::new();
