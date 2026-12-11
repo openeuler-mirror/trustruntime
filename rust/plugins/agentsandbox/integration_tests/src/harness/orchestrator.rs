@@ -522,7 +522,7 @@ mod tests {
         let msg = ManagementMessage {
             msg_type: "refresh_policy".to_string(),
             payload: serde_json::json!({
-                "container_id": { "cgroup_id": 42 },
+                "policy_key": { "cgroup_id": 42 },
                 "filter_config": { "default_policy": "allow" }
             }),
             request_id: "rid-e2e-1".to_string(),
@@ -537,7 +537,7 @@ mod tests {
         let frames = proxy.parsed_messages();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0]["msg_type"], "refresh_policy");
-        assert_eq!(frames[0]["payload"]["container_id"]["cgroup_id"], 42);
+        assert_eq!(frames[0]["payload"]["policy_key"]["cgroup_id"], 42);
         assert_eq!(
             frames[0]["payload"]["filter_config"]["default_policy"],
             "allow"
@@ -556,7 +556,7 @@ mod tests {
         for i in 0..3 {
             let msg = ManagementMessage {
                 msg_type: "remove_container".to_string(),
-                payload: serde_json::json!({ "container_id": { "cgroup_id": i } }),
+                payload: serde_json::json!({ "policy_key": { "cgroup_id": i } }),
                 request_id: format!("rid-{i}"),
             };
             sender.send(&msg).expect("send");

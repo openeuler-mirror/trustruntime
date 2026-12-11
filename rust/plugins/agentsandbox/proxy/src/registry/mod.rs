@@ -10,15 +10,15 @@
  * See the Mulan PSL v2 for more details.
  */
 
-//! 运行态注册面（容器键控，2026-09-01 API 重设计：单容器实现 + 多容器扩展预留）。
+//! 运行态注册面（策略键控，2026-09-01 API 重设计：单容器实现 + 多容器扩展预留）。
 //!
-//! 配置与 CA 均按 `container_id` 键控存储（`HashMap<container_id, ...>`——
-//! 多容器语义就绪）；当前单容器模型下仅一个条目。容器身份由**监听端点静态
-//! 绑定**（[`crate::facade::proxy_init`] 的 forwarding 端点）——服务管道按
-//! 端点关联的 container_id 查表，零运行时身份反查。
+//! 配置与 CA 均按 `policy_key` 键控存储（`HashMap<policy_key, ...>`——
+//! 多容器语义就绪）；当前单容器模型下仅一个条目。连接身份（policy_key）
+//! 经 [`Resolver`] 回调**连接级运行时解析**——服务管道按连接解析出的
+//! policy_key 查表。
 //!
 //! 监听绑定职责已移至 facade（proxy_init 直管 TcpListener）；本模块只持有
-//! 配置、CA、binary resolver 三类运行态。
+//! 配置、CA、身份解析回调三类运行态。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -29,10 +29,10 @@ use crate::model::{CaCert, FilterConfig, Protocol, ResolverOutput};
 
 /// 连接身份解析回调（K7，2026-09-05 重定义）：入参
 /// `(source, target, protocol)`——发起方地址、本地监听地址、连接协议；
-/// 输出 [`ResolverOutput`]（容器身份 + 进程二进制路径）。
+/// 输出 [`ResolverOutput`]（连接身份 policy_key + 进程二进制路径）。
 ///
 /// 调用语义：**每连接一次**（accept 后同步调用，连接级缓存）；
-/// 返回 `None` / container_id 空串 = 身份不可解析——该连接 fail-closed
+/// 返回 `None` / policy_key 空串 = 身份不可解析——该连接 fail-closed
 ///（配置查表 miss → 503；TLS 侧 CA 查表 miss → 拒绝握手）。
 pub type Resolver = Arc<dyn Fn(SocketAddr, SocketAddr, Protocol) -> Option<ResolverOutput> + Send + Sync>;
 
@@ -41,13 +41,13 @@ pub type ConfigValidator = Arc<dyn Fn(&FilterConfig) -> Result<(), ConfigError> 
 /// CA 格式校验器（rustls/X.509 解析，cert 子模块实现；经注入消费）。
 pub type CaValidator = Arc<dyn Fn(&CaCert) -> Result<(), CaError> + Send + Sync>;
 
-/// 运行态注册面：按 container_id 键控的配置与 CA 唯一持有方。
+/// 运行态注册面：按 policy_key 键控的配置与 CA 唯一持有方。
 pub struct Registry {
-    /// 容器过滤配置（container_id → FilterConfig；同 id 覆盖）。
+    /// 容器过滤配置（policy_key → FilterConfig；同 key 覆盖）。
     configs: RwLock<HashMap<String, FilterConfig>>,
-    /// 容器 CA 材料（container_id → CaCert；同 id 覆盖）。
+    /// 容器 CA 材料（policy_key → CaCert；同 key 覆盖）。
     cas: RwLock<HashMap<String, CaCert>>,
-    /// binary 解析回调（进程级单份；重复注册覆盖）。
+    /// 连接身份解析回调（进程级单份；重复注册覆盖）。
     resolver: RwLock<Option<Resolver>>,
     config_validator: Option<ConfigValidator>,
     ca_validator: Option<CaValidator>,
@@ -83,7 +83,7 @@ impl Registry {
         self
     }
 
-    /// 设置容器过滤配置（按 container_id 键控，同 id 覆盖）。
+    /// 设置容器过滤配置（按 policy_key 键控，同 key 覆盖）。
     ///
     /// 语义：结构非法拒绝并保持该容器旧配置（fail-closed）；**存储前
     /// 归一化排序**（2026-09-16）——rule_list 按 host.prio 降序（稳定
@@ -92,10 +92,10 @@ impl Registry {
     /// 单点保证（任意注入路径生效）。
     pub fn set_container_config(
         &self,
-        container_id: &str,
+        policy_key: &str,
         mut fc: FilterConfig,
     ) -> Result<(), ConfigError> {
-        if container_id.is_empty() {
+        if policy_key.is_empty() {
             return Err(ConfigError::Format);
         }
         match &self.config_validator {
@@ -114,27 +114,27 @@ impl Registry {
         // 配置落地）。
         crate::log_info!(
             "registry",
-            "container config updated: container={} rulesets={} config={}",
-            container_id,
+            "container config updated: policy_key={} rulesets={} config={}",
+            policy_key,
             fc.rule_list.len(),
             serde_json::to_string(&fc).unwrap_or_else(|_| "<serialize-failed>".to_string())
         );
         let mut configs = crate::lock_util::recovered(self.configs.write(), "registry");
-        configs.insert(container_id.to_string(), fc);
+        configs.insert(policy_key.to_string(), fc);
         Ok(())
     }
 
-    /// 清除容器过滤配置：无该容器配置返回 `ConfigError::NotFound`；
-    /// 清除后该容器流量 fail-closed（config_not_found）。
-    pub fn remove_container_policy(&self, container_id: &str) -> Result<(), ConfigError> {
+    /// 清除容器过滤配置：无该 key 配置返回 `ConfigError::NotFound`；
+    /// 清除后该 key 流量 fail-closed（config_not_found）。
+    pub fn remove_container_policy(&self, policy_key: &str) -> Result<(), ConfigError> {
         let mut configs = crate::lock_util::recovered(self.configs.write(), "registry");
-        match configs.remove(container_id) {
+        match configs.remove(policy_key) {
             Some(_) => {
                 // 配置移除落地确认（info——2026-10 补齐静默缺口；与 set
                 // 路径对称，流量 fail-closed 转变可观测）。
                 crate::log_info!(
                     "registry",
-                    "container config removed: container={container_id}"
+                    "container config removed: policy_key={policy_key}"
                 );
                 Ok(())
             }
@@ -142,16 +142,16 @@ impl Registry {
         }
     }
 
-    /// 取容器过滤配置快照（服务管道按端点绑定的 container_id 查询）。
-    pub fn config_for(&self, container_id: &str) -> Option<FilterConfig> {
+    /// 取容器过滤配置快照（服务管道按连接解析的 policy_key 查询）。
+    pub fn config_for(&self, policy_key: &str) -> Option<FilterConfig> {
         let configs = crate::lock_util::recovered(self.configs.read(), "registry");
-        configs.get(container_id).cloned()
+        configs.get(policy_key).cloned()
     }
 
-    /// 设置容器 CA（按 container_id 键控，同 id 覆盖；校验经注入 validator）。
-    pub fn set_container_ca(&self, container_id: &str, ca: CaCert) -> Result<(), CaError> {
-        if container_id.is_empty() {
-            // container_id 空属调用方程序错误——Err 收敛（CaError 单变体）。
+    /// 设置容器 CA（按 policy_key 键控，同 key 覆盖；校验经注入 validator）。
+    pub fn set_container_ca(&self, policy_key: &str, ca: CaCert) -> Result<(), CaError> {
+        if policy_key.is_empty() {
+            // policy_key 空属调用方程序错误——Err 收敛（CaError 单变体）。
             return Err(CaError::Invalid);
         }
         match &self.ca_validator {
@@ -162,24 +162,24 @@ impl Registry {
             ),
         }
         let mut cas = crate::lock_util::recovered(self.cas.write(), "registry");
-        cas.insert(container_id.to_string(), ca);
+        cas.insert(policy_key.to_string(), ca);
         Ok(())
     }
 
     /// 取容器 CA 材料快照（MITM 动态证书签发的 CA 来源）。
-    pub fn ca_for(&self, container_id: &str) -> Option<CaCert> {
+    pub fn ca_for(&self, policy_key: &str) -> Option<CaCert> {
         let cas = crate::lock_util::recovered(self.cas.read(), "registry");
-        cas.get(container_id).cloned()
+        cas.get(policy_key).cloned()
     }
 
-    /// 注册 binary 解析回调（K7）：重复注册覆盖。
-    pub fn register_binary_resolver(&self, resolver: Resolver) {
+    /// 注册 连接身份解析回调（K7）：重复注册覆盖。
+    pub fn register_identity_resolver(&self, resolver: Resolver) {
         let mut slot = crate::lock_util::recovered(self.resolver.write(), "registry");
         *slot = Some(resolver);
     }
 
-    /// 取当前 binary 解析回调。
-    pub fn binary_resolver(&self) -> Option<Resolver> {
+    /// 取当前 连接身份解析回调。
+    pub fn identity_resolver(&self) -> Option<Resolver> {
         crate::lock_util::recovered(self.resolver.read(), "registry").clone()
     }
 }
@@ -284,7 +284,7 @@ mod tests {
         let updated = events.iter().any(|e| {
             e.subsystem == "registry"
                 && e.message.contains("container config updated")
-                && e.message.contains("container=c-log")
+                && e.message.contains("policy_key=c-log")
                 && e.message.contains("\"default_policy\":\"deny\"")
                 && e.message.contains("*.trusted.com")
                 && e.message.contains("\"action\":\"allow\"")
@@ -295,14 +295,14 @@ mod tests {
         let removed = capture.events().iter().any(|e| {
             e.subsystem == "registry"
                 && e.message
-                    .contains("container config removed: container=c-log")
+                    .contains("container config removed: policy_key=c-log")
         });
         assert!(removed, "remove 日志应含移除确认");
     }
 
     // 空容器 ID 拒绝。
     #[test]
-    fn empty_container_id_rejected() {
+    fn empty_policy_key_rejected() {
         let reg = Registry::new();
         assert_eq!(
             reg.set_container_config("", fc("a.com")),
@@ -385,27 +385,27 @@ mod tests {
     }
 
     // resolver 注册覆盖与未注册语义（新签名：source/target/protocol →
-    // 容器身份 + binary_path）。
+    // 连接身份 policy_key + binary_path）。
     #[test]
     fn resolver_registration() {
         let reg = Registry::new();
-        assert!(reg.binary_resolver().is_none());
+        assert!(reg.identity_resolver().is_none());
         let mk = |id: &str| -> Resolver {
             let id = id.to_string();
             Arc::new(move |_src, _dst, _proto| {
                 Some(ResolverOutput {
-                    container_id: id.clone(),
+                    policy_key: id.clone(),
                     binary_path: "/usr/bin/test".to_string(),
                 })
             })
         };
-        reg.register_binary_resolver(mk("first"));
-        reg.register_binary_resolver(mk("second"));
-        let r = reg.binary_resolver().expect("resolver registered");
+        reg.register_identity_resolver(mk("first"));
+        reg.register_identity_resolver(mk("second"));
+        let r = reg.identity_resolver().expect("resolver registered");
         let src: SocketAddr = "10.0.0.1:40000".parse().unwrap();
         let dst: SocketAddr = "10.0.0.2:443".parse().unwrap();
         let out = r(src, dst, Protocol::Tcp).expect("resolved");
-        assert_eq!(out.container_id, "second");
+        assert_eq!(out.policy_key, "second");
         assert_eq!(out.binary_path, "/usr/bin/test");
     }
 

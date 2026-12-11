@@ -195,11 +195,11 @@ fn apply_config_to_container(fc: &Option<FilterConfig>, sp: &Option<SecurityPoli
     }
 }
 
-/// Sends filter_config bound to container_id to proxy. Returns true on success.
+/// Sends filter_config keyed by policy_key (container id) to proxy. Returns true on success.
 fn send_filter_config_to_proxy(sender: &Box<dyn MessageSender + Send>, container_id: &ContainerId, cfg: &FilterConfig) -> bool {
     let rid = format!("config-{}-{}", container_id, SystemTime::now()
         .duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-    let payload = serde_json::json!({ "container_id": container_id, "filter_config": cfg });
+    let payload = serde_json::json!({ "policy_key": container_id, "filter_config": cfg });
     match sender.send(&ManagementMessage {msg_type: MSG_REFRESH_POLICY.to_string(), payload, request_id: rid}) {
         Ok(resp) if resp.status == "ok" => true,
         Ok(resp) => {
@@ -240,7 +240,7 @@ fn unregister_container(container_id: ContainerId, mgmt: &Arc<Management>, sende
 fn send_remove_container_to_proxy(sender: &Box<dyn MessageSender + Send>, container_id: &ContainerId) {
     let rid = format!("remove-{}-{}", container_id, SystemTime::now()
         .duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-    let payload = serde_json::json!({ "container_id": container_id });
+    let payload = serde_json::json!({ "policy_key": container_id });
     match sender.send(&ManagementMessage {msg_type: MSG_REMOVE_CONTAINER.to_string(), payload, request_id: rid}) {
         Ok(resp) if resp.status == "ok" => {}
         Ok(resp) => eprintln!("container unregister: proxy rejected for {}: status={}", container_id, resp.status),

@@ -31,7 +31,7 @@ enum Call {
     SetConfig(String),
     RemovePolicy(String),
     SetCa(String),
-    RegisterBinaryResolver,
+    RegisterIdentityResolver,
     RegisterLogSink,
 }
 
@@ -59,43 +59,43 @@ impl FakeRegistry {
 impl RuntimeRegistry for FakeRegistry {
     fn set_container_config(
         &self,
-        container_id: &str,
+        policy_key: &str,
         fc: FilterConfig,
     ) -> Result<(), ConfigError> {
         self.calls
             .lock()
             .unwrap()
-            .push(Call::SetConfig(container_id.to_string()));
-        *self.config.lock().unwrap() = Some((container_id.to_string(), fc));
+            .push(Call::SetConfig(policy_key.to_string()));
+        *self.config.lock().unwrap() = Some((policy_key.to_string(), fc));
         Ok(())
     }
 
-    fn remove_container_policy(&self, container_id: &str) -> Result<(), ConfigError> {
+    fn remove_container_policy(&self, policy_key: &str) -> Result<(), ConfigError> {
         self.calls
             .lock()
             .unwrap()
-            .push(Call::RemovePolicy(container_id.to_string()));
+            .push(Call::RemovePolicy(policy_key.to_string()));
         let mut config = self.config.lock().unwrap();
         match config.take() {
-            Some((existing, _)) if existing == container_id => Ok(()),
+            Some((existing, _)) if existing == policy_key => Ok(()),
             _ => Err(ConfigError::NotFound),
         }
     }
 
-    fn set_container_ca(&self, container_id: &str, _ca: CaCert) -> Result<(), CaError> {
+    fn set_container_ca(&self, policy_key: &str, _ca: CaCert) -> Result<(), CaError> {
         self.calls
             .lock()
             .unwrap()
-            .push(Call::SetCa(container_id.to_string()));
-        *self.ca.lock().unwrap() = Some(container_id.to_string());
+            .push(Call::SetCa(policy_key.to_string()));
+        *self.ca.lock().unwrap() = Some(policy_key.to_string());
         Ok(())
     }
 
-    fn register_binary_resolver(&self, _resolver: Resolver) {
+    fn register_identity_resolver(&self, _resolver: Resolver) {
         self.calls
             .lock()
             .unwrap()
-            .push(Call::RegisterBinaryResolver);
+            .push(Call::RegisterIdentityResolver);
     }
 
     fn register_log_sink(&self, _sink: LogSink) {
@@ -157,7 +157,7 @@ fn noop_sink() -> LogSink {
 fn noop_resolver() -> Resolver {
     Arc::new(|_src, _dst, _proto| {
         Some(agentsandbox_proxy::model::ResolverOutput {
-            container_id: "c-001".to_string(),
+            policy_key: "c-001".to_string(),
             binary_path: "/usr/bin/python3".to_string(),
         })
     })
@@ -171,7 +171,7 @@ fn ca() -> CaCert {
 }
 
 // TC1（重构版）：完整初始化序列——set_container_config → set_container_ca
-// → register_log_sink → register_binary_resolver，fake 收到对应委托。
+// → register_log_sink → register_identity_resolver，fake 收到对应委托。
 #[test]
 fn tc1_container_api_delegation() {
     let fake = FakeRegistry::new();
@@ -180,7 +180,7 @@ fn tc1_container_api_delegation() {
     agentsandbox_proxy::set_container_config("c-001", valid_fc("api.example.com")).unwrap();
     agentsandbox_proxy::set_container_ca("c-001", ca()).unwrap();
     agentsandbox_proxy::register_log_sink(noop_sink());
-    agentsandbox_proxy::register_binary_resolver(noop_resolver());
+    agentsandbox_proxy::register_identity_resolver(noop_resolver());
 
     assert_eq!(
         fake.calls(),
@@ -188,7 +188,7 @@ fn tc1_container_api_delegation() {
             Call::SetConfig("c-001".to_string()),
             Call::SetCa("c-001".to_string()),
             Call::RegisterLogSink,
-            Call::RegisterBinaryResolver,
+            Call::RegisterIdentityResolver,
         ],
         "委托序列与入参一致"
     );
@@ -202,7 +202,7 @@ fn tc2_facade_parameter_validation() {
     let fake = FakeRegistry::new();
     let _rt = testing::install(fake.clone());
 
-    // container_id 空串 → Format。
+    // policy_key 空串 → Format。
     assert_eq!(
         agentsandbox_proxy::set_container_config("", valid_fc("a.com")),
         Err(ConfigError::Format)
@@ -272,7 +272,7 @@ fn tc9_lazy_initialization() {
     );
 }
 
-// proxy_init 契约：参数校验（container_id 空 / 端口 0 → InvalidEndpoint）。
+// proxy_init 契约：参数校验（policy_key 空 / 端口 0 → InvalidEndpoint）。
 // （真实绑定路径归 e2e——本测试仅校验前置校验，避免端口资源依赖。）
 #[tokio::test]
 async fn proxy_init_validates_endpoints() {

@@ -257,8 +257,8 @@ impl TryFrom<u8> for AuditEntryType {
 pub struct AuditLogEntry {
     /// Unix 毫秒时间戳（数值直接输出——不做格式化）。
     pub timestamp: u64,
-    /// 容器标识（监听端点绑定的 container_id——2026-09-01 API 重设计）。
-    pub container_id: String,
+    /// 策略键（连接级 resolver 解析；配置/CA 查表键）。
+    pub policy_key: String,
     /// 审计场景标识："kata" / "lib"。
     pub scenario: String,
     /// SNI 域名。
@@ -516,7 +516,7 @@ mod tests {
         let e = AuditLogEntry {
             rule_id: None,
             timestamp: 1_787_708_579_123,
-            container_id: "c-test".to_string(),
+            policy_key: "c-test".to_string(),
             scenario: "kata".to_string(),
             domain: "api.example.com".to_string(),
             url_path: "/v1/chat".to_string(),
@@ -563,7 +563,7 @@ mod tests {
     #[test]
     fn audit_entry_type_compatibility() {
         let legacy = r#"{
-            "timestamp":1787708579123,"container_id":"c","scenario":"lib",
+            "timestamp":1787708579123,"policy_key":"c","scenario":"lib",
             "domain":"a.com","url_path":"/","method":"GET","status_code":200,
             "action":"allow","reason":"default_policy","source_ip":null,"target_ip":null
         }"#;
@@ -604,7 +604,7 @@ pub struct CaCert {
     pub key_pem: Vec<u8>,
 }
 
-/// 容器监听端点（`{ip, port}`——纯地址形态；容器身份经
+/// 容器监听端点（`{ip, port}`——纯地址形态；连接身份（policy_key）经
 /// [`crate::registry::Resolver`] 连接级运行时解析，零静态配置）。
 #[derive(Debug, Clone)]
 pub struct ContainerEndpoint {
@@ -636,19 +636,19 @@ pub enum Protocol {
     Tcp,
 }
 
-/// Resolver 回调输出：容器身份 + 进程二进制路径（连接级身份解析结果）。
+/// Resolver 回调输出：连接身份（policy_key）+ 进程二进制路径（连接级身份解析结果）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolverOutput {
-    /// 容器标识（非空；配置/CA 查表键）。
-    pub container_id: String,
+    /// 策略键（非空；配置/CA 查表键）。
+    pub policy_key: String,
     /// 进程二进制路径（如 `/usr/bin/python3`；空串视为未解析——
     /// 规则含 binary 条件时按 binary_not_found fail-closed）。
     pub binary_path: String,
 }
 
 /// proxy 初始化配置（[`crate::facade::proxy_init`] 入参；单容器实现 +
-/// 多容器扩展预留——容器身份经 [`crate::registry::Resolver`] 连接级
-/// 运行时解析，不经静态配置）。
+/// 多容器扩展预留——连接身份（policy_key）经 [`crate::registry::Resolver`]
+/// 连接级运行时解析，不经静态配置）。
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
     /// 转发流量接收端点（接入完整服务管道：MITM/过滤/审计/转发）。

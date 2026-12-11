@@ -222,9 +222,9 @@ async fn spawn_proxy(
     let registry = Arc::new(Registry::new());
     // 连接级身份解析测试缝（生产为集成方回调——resolver 未注册时全部
     // 连接身份未解析 fail-closed）。
-    registry.register_binary_resolver(Arc::new(|_src, _dst, _proto| {
+    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
         Some(agentsandbox_proxy::model::ResolverOutput {
-            container_id: "c-test".to_string(),
+            policy_key: "c-test".to_string(),
             binary_path: "/usr/bin/infer-bin".to_string(),
         })
     }));

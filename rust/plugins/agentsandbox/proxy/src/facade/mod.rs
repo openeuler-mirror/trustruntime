@@ -14,12 +14,12 @@
 //! 多容器扩展预留）。
 //!
 //! 4 个配置 API + 1 个初始化 API：
-//! - [`set_container_config`] / [`remove_container_policy`]：按容器键控的
-//!   过滤配置（同 id 覆盖 / 按 id 删除）；
-//! - [`set_container_ca`]：按容器键控的 MITM CA（双 PEM 结构体）；
+//! - [`set_container_config`] / [`remove_container_policy`]：按 policy_key
+//!   键控的过滤配置（同 key 覆盖 / 按 key 删除）；
+//! - [`set_container_ca`]：按 policy_key 键控的 MITM CA（双 PEM 结构体）；
 //! - [`proxy_init`]：一次性初始化——绑定 forwarding 端点（接入完整服务
-//!   管道；容器身份经 [`register_binary_resolver`] 回调连接级运行时解析）；
-//! - [`register_binary_resolver`] / [`register_log_sink`]：进程级回调注册。
+//!   管道；连接身份经 [`register_identity_resolver`] 回调连接级运行时解析）；
+//! - [`register_identity_resolver`] / [`register_log_sink`]：进程级回调注册。
 //!
 //! 配置与 CA 均可独立调用（每请求实时查表）；未 set 配置或 CA 的容器
 //! 流量 fail-closed 拒绝（503 / TLS 层关闭）。
@@ -41,14 +41,14 @@ use crate::registry::{Registry, Resolver};
 #[doc(hidden)]
 pub trait RuntimeRegistry: Send + Sync {
     /// 设置容器过滤配置。
-    fn set_container_config(&self, container_id: &str, fc: FilterConfig)
+    fn set_container_config(&self, policy_key: &str, fc: FilterConfig)
         -> Result<(), ConfigError>;
     /// 清除容器过滤配置。
-    fn remove_container_policy(&self, container_id: &str) -> Result<(), ConfigError>;
+    fn remove_container_policy(&self, policy_key: &str) -> Result<(), ConfigError>;
     /// 设置容器 CA。
-    fn set_container_ca(&self, container_id: &str, ca: CaCert) -> Result<(), CaError>;
+    fn set_container_ca(&self, policy_key: &str, ca: CaCert) -> Result<(), CaError>;
     /// 注册 binary 解析回调。
-    fn register_binary_resolver(&self, resolver: Resolver);
+    fn register_identity_resolver(&self, resolver: Resolver);
     /// 注册日志回调。
     fn register_log_sink(&self, sink: LogSink);
 }
@@ -80,7 +80,7 @@ fn runtime() -> Arc<dyn RuntimeRegistry> {
     guard.get_or_insert_with(production_runtime).clone()
 }
 
-/// 生产运行态：Registry 委托 + 容器键控 CA 持有器。
+/// 生产运行态：Registry 委托 + 策略键控 CA 持有器。
 struct RegistryRuntime {
     registry: Arc<Registry>,
     cert_services: Arc<crate::cert::ContainerCertServices>,
@@ -89,27 +89,27 @@ struct RegistryRuntime {
 impl RuntimeRegistry for RegistryRuntime {
     fn set_container_config(
         &self,
-        container_id: &str,
+        policy_key: &str,
         fc: FilterConfig,
     ) -> Result<(), ConfigError> {
-        self.registry.set_container_config(container_id, fc)
+        self.registry.set_container_config(policy_key, fc)
     }
 
-    fn remove_container_policy(&self, container_id: &str) -> Result<(), ConfigError> {
-        self.registry.remove_container_policy(container_id)
+    fn remove_container_policy(&self, policy_key: &str) -> Result<(), ConfigError> {
+        self.registry.remove_container_policy(policy_key)
     }
 
-    fn set_container_ca(&self, container_id: &str, ca: CaCert) -> Result<(), CaError> {
+    fn set_container_ca(&self, policy_key: &str, ca: CaCert) -> Result<(), CaError> {
         // registry 记账 + cert_services 供证面同步（同一调用内更新——
         // serve 装配从 production_components() 读取，状态即时生效）。
-        self.registry.set_container_ca(container_id, ca.clone())?;
+        self.registry.set_container_ca(policy_key, ca.clone())?;
         self.cert_services
-            .set_ca(container_id, &ca)
+            .set_ca(policy_key, &ca)
             .map_err(|_| CaError::Invalid)
     }
 
-    fn register_binary_resolver(&self, resolver: Resolver) {
-        self.registry.register_binary_resolver(resolver);
+    fn register_identity_resolver(&self, resolver: Resolver) {
+        self.registry.register_identity_resolver(resolver);
     }
 
     fn register_log_sink(&self, sink: LogSink) {
@@ -128,29 +128,29 @@ fn production_runtime() -> Arc<dyn RuntimeRegistry> {
     })
 }
 
-/// 设置容器过滤配置（同 id 覆盖）。
+/// 设置容器过滤配置（同 key 覆盖）。
 ///
-/// 参数校验：container_id 非空；结构经 K10 校验（uri 模式等）——非法返回
-/// `ConfigError::Format` 且保持该容器旧配置（fail-closed）。
-pub fn set_container_config(container_id: &str, fc: FilterConfig) -> Result<(), ConfigError> {
-    if container_id.is_empty() {
+/// 参数校验：policy_key 非空；结构经 K10 校验（uri 模式等）——非法返回
+/// `ConfigError::Format` 且保持该 key 旧配置（fail-closed）。
+pub fn set_container_config(policy_key: &str, fc: FilterConfig) -> Result<(), ConfigError> {
+    if policy_key.is_empty() {
         return Err(ConfigError::Format);
     }
     validate_filter_config(&fc)?;
-    runtime().set_container_config(container_id, fc)
+    runtime().set_container_config(policy_key, fc)
 }
 
-/// 清除容器过滤配置：无该容器配置返回 `ConfigError::NotFound`（幂等语义，
-/// 调用方可忽略）；清除后该容器流量 fail-closed（config_not_found）。
-pub fn remove_container_policy(container_id: &str) -> Result<(), ConfigError> {
-    runtime().remove_container_policy(container_id)
+/// 清除容器过滤配置：无该 key 配置返回 `ConfigError::NotFound`（幂等语义，
+/// 调用方可忽略）；清除后该 key 流量 fail-closed（config_not_found）。
+pub fn remove_container_policy(policy_key: &str) -> Result<(), ConfigError> {
+    runtime().remove_container_policy(policy_key)
 }
 
-/// 设置容器 CA（MITM 动态证书签发的 CA 来源；同 id 覆盖并清该容器
+/// 设置容器 CA（MITM 动态证书签发的 CA 来源；同 key 覆盖并清该 key
 /// 证书缓存）。格式非法（PEM/X.509/PKCS#8 解析失败）返回
-/// `CaError::Invalid`；未设置的容器 TLS 流量被拒（ca_error）。
-pub fn set_container_ca(container_id: &str, ca: CaCert) -> Result<(), CaError> {
-    runtime().set_container_ca(container_id, ca)
+/// `CaError::Invalid`；未设置 CA 的 key 其 TLS 流量被拒（ca_error）。
+pub fn set_container_ca(policy_key: &str, ca: CaCert) -> Result<(), CaError> {
+    runtime().set_container_ca(policy_key, ca)
 }
 
 /// 注册连接身份解析回调（K7，2026-09-05 重定义）：重复注册覆盖。
@@ -159,14 +159,14 @@ pub fn set_container_ca(container_id: &str, ca: CaCert) -> Result<(), CaError> {
 /// - **source**：发起方地址（连接对端）；
 /// - **target**：本地监听地址（流量到达的端点）；
 /// - **protocol**：连接协议（当前统一 `Protocol::Tcp`）；
-/// - 输出 `ResolverOutput { container_id, binary_path }`——容器身份
-///   （配置/CA 查表键）+ 进程二进制路径（规则 binary 维度求值输入）。
+/// - 输出 `ResolverOutput { policy_key, binary_path }`——连接身份
+///   policy_key（配置/CA 查表键）+ 进程二进制路径（规则 binary 维度求值输入）。
 ///
 /// 调用语义：**每连接一次**（accept 后同步调用，连接级缓存）；
-/// 未注册 / 返回 None / container_id 空串 → 身份未解析——该连接
+/// 未注册 / 返回 None / policy_key 空串 → 身份未解析——该连接
 /// fail-closed（配置 503 / TLS 拒握手 / binary_not_found）。
-pub fn register_binary_resolver(resolver: Resolver) {
-    runtime().register_binary_resolver(resolver);
+pub fn register_identity_resolver(resolver: Resolver) {
+    runtime().register_identity_resolver(resolver);
 }
 
 /// 注册统一日志回调（K13）：重复注册覆盖。回调承接全部日志类别
@@ -229,7 +229,7 @@ pub enum ProxyInitError {
     /// forwarding 端点绑定失败（占用等）。
     #[error("forwarding bind: {0}")]
     ForwardingBind(BindError),
-    /// 配置非法（container_id 空 / 端口 0 / 路由条目 host 或 url 空）。
+    /// 配置非法（policy_key 空 / 端口 0 / 路由条目 host 或 url 空）。
     #[error("invalid endpoint")]
     InvalidEndpoint,
     /// 上游代理 env 非法（`http_proxy`/`https_proxy` 非
@@ -249,8 +249,8 @@ static INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// proxy 初始化（一次性调用）。
 ///
 /// - **forwarding 端点**：绑定并自动启动完整服务（MITM/过滤/审计/转发）；
-///   容器身份经 [`register_binary_resolver`] 回调**连接级运行时解析**
-///   （source/target/protocol → container_id + binary_path）；
+///   连接身份经 [`register_identity_resolver`] 回调**连接级运行时解析**
+///   （source/target/protocol → policy_key + binary_path）；
 /// - **inference_routes**：推理路由列表（host+url 精确匹配；命中即旁通
 ///   过滤引擎，交推理路由外部库裁决——AR-005；空列表 = 无分流）；
 /// - **router_config_dir**：推理路由真实库初始化（AR-005）——
@@ -663,7 +663,7 @@ pub mod testing {
             fn set_container_ca(&self, _: &str, _: CaCert) -> Result<(), CaError> {
                 Ok(())
             }
-            fn register_binary_resolver(&self, _: Resolver) {}
+            fn register_identity_resolver(&self, _: Resolver) {}
             fn register_log_sink(&self, sink: LogSink) {
                 // 与生产语义一致：回调真实装进 logging 模块（audit 路径
                 // 可测——契约测试断言 fail-closed 传播依赖此行为）。

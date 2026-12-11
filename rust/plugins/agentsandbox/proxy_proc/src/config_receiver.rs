@@ -27,17 +27,17 @@ pub const MSG_REMOVE_CONTAINER: &str = "remove_container";
 /// HC → proxy_proc 下发 API key（set/delete——2026-09-17）。
 pub const MSG_SET_API_KEY: &str = "set_api_key";
 
-/// refresh_policy payload from HC: { container_id, filter_config }.
+/// refresh_policy payload from HC: { policy_key, filter_config }.
 #[derive(Debug, Deserialize)]
 struct RefreshPolicyPayload {
-    container_id: ContainerId,
+    policy_key: ContainerId,
     filter_config: FilterConfig,
 }
 
-/// remove_container payload from HC: { container_id }.
+/// remove_container payload from HC: { policy_key }.
 #[derive(Debug, Deserialize)]
 struct RemoveContainerPayload {
-    container_id: ContainerId,
+    policy_key: ContainerId,
 }
 
 /// Global CA material (loaded once at startup, applied to each new container).
@@ -56,8 +56,8 @@ pub fn global_ca() -> Option<&'static CaCert> {
 /// Receives container lifecycle and config updates from HiController via Unix socket.
 ///
 /// HC sends:
-/// - `refresh_policy`: { container_id, filter_config } — create/update container config + CA
-/// - `remove_container`: { container_id } — remove container config (on destruction)
+/// - `refresh_policy`: { policy_key, filter_config } — create/update container config + CA
+/// - `remove_container`: { policy_key } — remove container config (on destruction)
 pub struct ConfigReceiver {
     socket_path: String,
 }
@@ -118,16 +118,16 @@ fn handle_refresh_policy(msg: &ManagementMessage) -> ManagementResponse {
             };
         }
     };
-    let container_id = payload.container_id.as_key();
+    let policy_key = payload.policy_key.as_key();
     if let Some(ca) = CA_MATERIAL.get() {
-        if let Err(e) = set_container_ca(&container_id, ca.clone()) {
-            eprintln!("[WARN] proxy_proc: set_container_ca failed for {}: {:?}", container_id, e);
+        if let Err(e) = set_container_ca(&policy_key, ca.clone()) {
+            eprintln!("[WARN] proxy_proc: set_container_ca failed for {}: {:?}", policy_key, e);
         }
     }
-    match set_container_config(&container_id, payload.filter_config) {
+    match set_container_config(&policy_key, payload.filter_config) {
         Ok(()) => ManagementResponse {
             status: "ok".to_string(),
-            detail: Some(serde_json::json!({ "container_id": payload.container_id })),
+            detail: Some(serde_json::json!({ "policy_key": payload.policy_key })),
             request_id: msg.request_id.clone(),
         },
         Err(e) => ManagementResponse {
@@ -149,21 +149,21 @@ fn handle_remove_container(msg: &ManagementMessage) -> ManagementResponse {
             };
         }
     };
-    let container_id = payload.container_id.as_key();
-    match remove_container_policy(&container_id) {
+    let policy_key = payload.policy_key.as_key();
+    match remove_container_policy(&policy_key) {
         Ok(()) => {
-            eprintln!("[INFO] proxy_proc: removed container {}", payload.container_id);
+            eprintln!("[INFO] proxy_proc: removed container {}", payload.policy_key);
             ManagementResponse {
                 status: "ok".to_string(),
-                detail: Some(serde_json::json!({ "container_id": payload.container_id })),
+                detail: Some(serde_json::json!({ "policy_key": payload.policy_key })),
                 request_id: msg.request_id.clone(),
             }
         }
         Err(e) => {
-            eprintln!("[WARN] proxy_proc: remove for {}: {:?}", payload.container_id, e);
+            eprintln!("[WARN] proxy_proc: remove for {}: {:?}", payload.policy_key, e);
             ManagementResponse {
                 status: "ok".to_string(),
-                detail: Some(serde_json::json!({ "container_id": payload.container_id, "note": "already removed" })),
+                detail: Some(serde_json::json!({ "policy_key": payload.policy_key, "note": "already removed" })),
                 request_id: msg.request_id.clone(),
             }
         }
