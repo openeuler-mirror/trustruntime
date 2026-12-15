@@ -33,6 +33,8 @@ enum Call {
     SetCa(String),
     RegisterIdentityResolver,
     RegisterLogSink,
+    SetSystemConfig,
+    RegisterAskHandler,
 }
 
 /// fake 运行态（记录委托序列与配置状态）。
@@ -40,6 +42,7 @@ struct FakeRegistry {
     calls: Mutex<Vec<Call>>,
     config: Mutex<Option<(String, FilterConfig)>>,
     ca: Mutex<Option<String>>,
+    system_config: Mutex<Option<agentsandbox_proxy::model::SystemConfig>>,
 }
 
 impl FakeRegistry {
@@ -48,6 +51,7 @@ impl FakeRegistry {
             calls: Mutex::new(Vec::new()),
             config: Mutex::new(None),
             ca: Mutex::new(None),
+            system_config: Mutex::new(None),
         })
     }
 
@@ -100,6 +104,15 @@ impl RuntimeRegistry for FakeRegistry {
 
     fn register_log_sink(&self, _sink: LogSink) {
         self.calls.lock().unwrap().push(Call::RegisterLogSink);
+    }
+
+    fn set_system_config(&self, config: agentsandbox_proxy::model::SystemConfig) {
+        self.calls.lock().unwrap().push(Call::SetSystemConfig);
+        *self.system_config.lock().unwrap() = Some(config);
+    }
+
+    fn register_ask_handler(&self, _handler: Arc<dyn agentsandbox_proxy::ask::ActionAskHandler>) {
+        self.calls.lock().unwrap().push(Call::RegisterAskHandler);
     }
 }
 
@@ -309,4 +322,44 @@ async fn proxy_init_validates_endpoints() {
         agentsandbox_proxy::proxy_init(&cfg(&mk(19443), vec![route("api.example.com", "")])),
         Err(agentsandbox_proxy::ProxyInitError::InvalidEndpoint)
     ));
+}
+
+// TC10（2026-12）：set_system_config / register_ask_handler 门面委托。
+#[test]
+fn tc10_system_config_and_ask_handler_delegation() {
+    let fake = FakeRegistry::new();
+    let _rt: InstalledRuntime = testing::install(fake.clone());
+
+    // set_system_config：无校验（infallible）直通委托 + 状态落 fake。
+    agentsandbox_proxy::set_system_config(agentsandbox_proxy::model::SystemConfig {
+        feature_config: agentsandbox_proxy::model::FeatureConfig {
+            decrypt_enabled: false,
+        },
+        ask_timeout_ms: 42_000,
+    });
+    let stored = fake.system_config.lock().unwrap().clone().unwrap();
+    assert!(!stored.feature_config.decrypt_enabled);
+    assert_eq!(stored.ask_timeout_ms, 42_000);
+
+    // register_ask_handler：直通委托（重复注册覆盖语义归 Registry 单测）。
+    struct NopAsk;
+    #[async_trait::async_trait]
+    impl agentsandbox_proxy::ask::ActionAskHandler for NopAsk {
+        async fn ask(
+            &self,
+            _req: agentsandbox_proxy::ask::ActionAskRequest,
+        ) -> agentsandbox_proxy::ask::ActionAskResponse {
+            agentsandbox_proxy::ask::ActionAskResponse {
+                action: agentsandbox_proxy::ask::AskAction::Deny,
+                reason: "nop".to_string(),
+            }
+        }
+    }
+    agentsandbox_proxy::register_ask_handler(Arc::new(NopAsk));
+
+    assert_eq!(
+        fake.calls(),
+        vec![Call::SetSystemConfig, Call::RegisterAskHandler],
+        "新 API 委托序列一致"
+    );
 }

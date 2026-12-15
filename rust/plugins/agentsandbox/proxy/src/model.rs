@@ -29,9 +29,14 @@ pub enum Policy {
     /// 告警（2026-09-09）：黑白名单均未命中时——流量**放行** +
     /// 审计条目标记告警（`AuditLogEntry::entry_type = Alert`）。
     Alert,
+    /// 询问（2026-12）：全部规则集未命中时——proxy 不立即决策，转而
+    /// 调用集成方经 [`crate::facade::register_ask_handler`] 注册的
+    /// `ActionAskHandler` 异步询问接口；等待期间保持连接，最终动作以
+    /// handler 返回为准（未注册 handler / 超时 → fail-closed deny）。
+    Ask,
 }
 
-/// 求值决策动作（K3 契约常量："allow" / "deny"）。
+/// 求值决策动作（K3 契约常量："allow" / "deny" / "ask"）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
@@ -39,6 +44,10 @@ pub enum Action {
     Allow,
     /// 拒绝（关闭）。
     Deny,
+    /// 询问（**决策中间态**，2026-12）：`default_policy=ask` 且全部规则
+    /// 未命中时 evaluate 返回——由服务层调用 ask handler 决议后收敛为
+    /// allow/deny；**审计条目永不携带该值**（决议先于条目组装）。
+    Ask,
 }
 
 /// 决策原因枚举（K3 契约常量，说明书 4.1.3；serde 值与审计 JSON 一致）。
@@ -68,6 +77,13 @@ pub enum Reason {
     InferenceRoute,
     DnsResolveError,
     MalformedPath,
+    /// 询问决议完成（2026-12）：ask handler 返回的最终动作（allow/deny）
+    /// 均以本 reason 记审计——handler 返回的自由文本 reason 仅进运行日志。
+    Ask,
+    /// ask handler 未注册（或 handler 任务失败）——fail-closed deny。
+    AskHandlerMissing,
+    /// ask 等待超过 `SystemConfig.ask_timeout_ms`——fail-closed deny。
+    AskTimeout,
 }
 
 /// 规则动作（2026-09-16 结构重设计）：deny=黑名单阻断 / alert=黑名单
@@ -509,6 +525,63 @@ mod tests {
         );
     }
 
+    // 2026-12 新值序列化：Policy::Ask / Action::Ask（决策中间态）与
+    // ask 三 reason（ask / ask_handler_missing / ask_timeout）。
+    #[test]
+    fn ask_variant_serde_values() {
+        assert_eq!(
+            serde_json::to_string(&Policy::Ask).unwrap(),
+            "\"ask\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Action::Ask).unwrap(),
+            "\"ask\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Reason::Ask).unwrap(),
+            "\"ask\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Reason::AskHandlerMissing).unwrap(),
+            "\"ask_handler_missing\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Reason::AskTimeout).unwrap(),
+            "\"ask_timeout\""
+        );
+        // 反序列化（配置交付链形态）。
+        assert_eq!(
+            serde_json::from_str::<Policy>("\"ask\"").unwrap(),
+            Policy::Ask
+        );
+        // 老值往返不受影响（兼容锚点）。
+        assert_eq!(
+            serde_json::from_str::<Policy>("\"alert\"").unwrap(),
+            Policy::Alert
+        );
+    }
+
+    // SystemConfig / FeatureConfig 默认值与 serde 兜底（2026-12）：
+    // 未调用 set_system_config 时全量默认 = 现状行为（单开关 true）。
+    #[test]
+    fn system_config_defaults() {
+        let d = SystemConfig::default();
+        assert!(d.feature_config.decrypt_enabled);
+        assert_eq!(d.ask_timeout_ms, 300_000);
+        // serde 缺省字段兜底（向后/向前兼容形态）。
+        let back: SystemConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(back, SystemConfig::default());
+        let partial: SystemConfig =
+            serde_json::from_str(r#"{"feature_config":{"decrypt_enabled":false}}"#).unwrap();
+        assert!(!partial.feature_config.decrypt_enabled);
+        // 序列化往返。
+        let json = serde_json::to_string(&d).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SystemConfig>(&json).unwrap(),
+            d
+        );
+    }
+
     // K4 契约序列化：audit_log_entry 12+1 字段（可空字段为 null 不省略；
     // type 数值映射 0/1；rule_id 仅命中时输出）。
     #[test]
@@ -630,7 +703,11 @@ pub struct UpstreamEndpoint {
 
 /// 连接协议类型（[`crate::registry::Resolver`] 入参；当前监听统一
 /// TCP——后续协议扩展经新增变体）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// serde（2026-12，ask 契约 [`crate::ask::ActionAskRequest`] 交付需要）
+/// 小写形态 `"tcp"`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Protocol {
     /// TCP 连接。
     Tcp,
@@ -672,4 +749,66 @@ pub struct InferenceRoute {
     pub host: String,
     /// 请求路径（非空，如 `/v1/chat/completions`）。
     pub url: String,
+}
+
+/// 系统级功能配置（[`crate::facade::set_system_config`] 入参，2026-12）。
+///
+/// 进程级全局开关（与 policy_key 键控的容器配置正交）；默认值见
+/// [`Default`]——未调用 `set_system_config` 时为默认行为（与
+/// 历史版本零差异）。热更新即时生效（服务管道按请求/按连接实时读取）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemConfig {
+    /// 功能开关组。
+    #[serde(default)]
+    pub feature_config: FeatureConfig,
+    /// ask 等待超时（毫秒，2026-12）：`default_policy=ask` 决策交由
+    /// ask handler 异步决议的等待上限；超时 fail-closed deny
+    ///（reason=`ask_timeout`）。默认 300_000（5 分钟——人工审批量级）；
+    /// **0 = 不超时**（无限等待，连接保持）。
+    #[serde(default = "default_ask_timeout_ms")]
+    pub ask_timeout_ms: u64,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            feature_config: FeatureConfig::default(),
+            ask_timeout_ms: default_ask_timeout_ms(),
+        }
+    }
+}
+
+/// 功能开关组（`SystemConfig.feature_config`，2026-12 单开关合并语义）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureConfig {
+    /// **唯一合并开关**（默认 `true`）：
+    /// - `true`：全量行为——MITM 解密（动态证书）+ 全维规则求值
+    ///   （domain/method/path/binary）+ 推理路由分流 + 全部消息处理
+    ///   与审计（现状）；
+    /// - `false`：降级模式——**不解密**（全链无 MITM，不消费容器 CA），
+    ///   求值**仅 host 维度**（规则集 host 命中取归一化后首条规则动作），
+    ///   http/https **仅处理 CONNECT 消息**（唯一执法点：CONNECT 层
+    ///   host 求值 + 审计 + ask）；其余流量全部放过——明文非 CONNECT
+    ///   请求解析转发（不求值不审计）、透明 TLS 与 CONNECT 隧道内部
+    ///   **非 CONNECT 流量纯盲**（SNI 仅用于建连路由，不求值不审计）。
+    #[serde(default = "default_true")]
+    pub decrypt_enabled: bool,
+}
+
+impl Default for FeatureConfig {
+    fn default() -> Self {
+        Self {
+            decrypt_enabled: default_true(),
+        }
+    }
+}
+
+/// serde 默认值辅助。
+fn default_true() -> bool {
+    true
+}
+
+/// ask 超时默认值（5 分钟）。
+fn default_ask_timeout_ms() -> u64 {
+    300_000
 }

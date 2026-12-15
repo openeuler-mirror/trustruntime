@@ -10,10 +10,11 @@ pub fn parse_toml(toml_content: &str) -> Result<TomlConfig, ParseError> {
 }
 
 /// Parses [proxy] section from TOML content and returns validated FilterConfig.
-/// Validates default_policy (allow/deny/alert), policy_change_strategy
-/// (drain/reset), and ruleset fields (2026-09-16 structure: name non-empty,
-/// host type-specific field presence, target/binary rule field non-empty,
-/// action values deny/block/alert/allow).
+/// Validates default_policy (allow/deny/alert/ask——ask 为 2026-12 proxy
+/// lib ask 决议通道新增值), policy_change_strategy (drain/reset), and
+/// ruleset fields (2026-09-16 structure: name non-empty, host type-specific
+/// field presence, target/binary rule field non-empty, action values
+/// deny/block/alert/allow).
 /// Returns ParseError on validation failure.
 pub fn parse_proxy_policy(toml_content: &str) -> Result<FilterConfig, ParseError> {
     let config = parse_toml(toml_content)?;
@@ -22,7 +23,7 @@ pub fn parse_proxy_policy(toml_content: &str) -> Result<FilterConfig, ParseError
     })?;
     if !matches!(
         fc.default_policy.as_str(),
-        "allow" | "deny" | "alert"
+        "allow" | "deny" | "alert" | "ask"
     ) {
         return Err(ParseError::TypeMismatch { section: "proxy".to_string() });
     }
@@ -83,7 +84,7 @@ pub fn parse_security_policy(toml_content: &str) -> Result<SecurityPolicy, Parse
     if sp.enforcement_mode != "block" && sp.enforcement_mode != "alert" {
         return Err(ParseError::TypeMismatch { section: "security".to_string() });
     }
-    for (_i, rule) in sp.network_rules.iter().enumerate() {
+    for rule in sp.network_rules.iter() {
         match rule.action.as_str() {
             "allow" | "block" | "redirect_to_proxy" => {}
             _ => return Err(ParseError::TypeMismatch { section: "security".to_string() }),
@@ -93,4 +94,38 @@ pub fn parse_security_policy(toml_content: &str) -> Result<SecurityPolicy, Parse
         }
     }
     Ok(sp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // default_policy 合法值（2026-12 起 ask 放行——proxy lib ask 决议
+    // 通道的交付链打通；其余非法值拒绝不变）。
+    #[test]
+    fn default_policy_accepts_ask() {
+        let ok = r#"
+version = 1
+[proxy]
+default_policy = "ask"
+policy_change_strategy = "drain"
+[[proxy.ruleset]]
+name = "r1"
+host = { type = "host", context = "a.com", prio = 100 }
+targetrules = [
+  { method = "*", path = "*", action = "allow" },
+]
+"#;
+        let fc = parse_proxy_policy(ok).unwrap();
+        assert_eq!(fc.default_policy, "ask");
+
+        // 老值不受影响。
+        for p in ["allow", "deny", "alert"] {
+            let toml = ok.replace("\"ask\"", &format!("\"{p}\""));
+            assert_eq!(parse_proxy_policy(&toml).unwrap().default_policy, p);
+        }
+        // 非法值仍拒绝。
+        let bad = ok.replace("\"ask\"", "\"maybe\"");
+        assert!(parse_proxy_policy(&bad).is_err());
+    }
 }

@@ -213,6 +213,120 @@ pub fn evaluate(
             alert: true,
             rule_id: None,
         },
+        // ask（2026-12）：不立即决策——服务层调用 ask handler 异步决议
+        //（见 server 的 resolve_ask）；审计 reason 由决议结果收敛。
+        Policy::Ask => Decision {
+            action: Action::Ask,
+            reason: Reason::DefaultPolicy,
+            alert: false,
+            rule_id: None,
+        },
+    }
+}
+
+/// host 维度求值（2026-12，`decrypt_enabled=false` 专用——TLS 内容
+/// 不可见时的降级求值形态）。
+///
+/// 语义（用户决策 2026-12-12）：规则集按 host 匹配（type=host glob /
+/// type=ip CIDR——与全维求值同匹配器）后，**取该规则集归一化后的首条
+/// 规则动作**（binaryrules 先于 targetrules；排序保证 deny>alert>allow
+/// ——即该规则集内最优先动作）；method/path/binary 维度**不参与匹配**。
+/// host 命中但规则集无任何规则的 → 链式继续下一规则集；全部未命中走
+/// `default_policy`（含 Ask——服务层交 ask handler 决议）。
+pub fn evaluate_host_only(domain: &str, target_ips: &[std::net::IpAddr], fc: &FilterConfig) -> Decision {
+    for rs in &fc.rule_list {
+        // host 匹配（method/path/binary 维度不参与——占位入参）。
+        let req = RequestMeta {
+            domain,
+            method: "",
+            url_path: "",
+            url_path_norm: "",
+            binary_path: None,
+            target_ips,
+            target_port: 0, // port 预留不参与。
+        };
+        if !ruleset_matches(&req, rs) {
+            crate::log_debug!(
+                "filter",
+                "host-only: ruleset skipped: name={} prio={}",
+                rs.name,
+                rs.host.prio
+            );
+            continue;
+        }
+        // 首条规则（归一化序：binaryrules 先于 targetrules，deny>alert>allow）。
+        let first_action = rs
+            .binaryrules
+            .first()
+            .map(|b| b.action)
+            .or_else(|| rs.targetrules.first().map(|t| t.action));
+        let Some(action) = first_action else {
+            // host 命中但无规则 → 链式继续（与全维求值同语义）。
+            crate::log_debug!(
+                "filter",
+                "host-only: ruleset no rule: name={} prio={}",
+                rs.name,
+                rs.host.prio
+            );
+            continue;
+        };
+        let rule_id = rs.rule_id.clone();
+        crate::log_debug!(
+            "filter",
+            "host-only: ruleset hit: name={} prio={} action={:?}",
+            rs.name,
+            rs.host.prio,
+            action
+        );
+        return match action {
+            RuleAction::Deny => Decision {
+                action: Action::Deny,
+                reason: Reason::BlacklistMatch,
+                alert: false,
+                rule_id,
+            },
+            RuleAction::Alert => Decision {
+                action: Action::Allow,
+                reason: Reason::BlacklistMatch,
+                alert: true,
+                rule_id,
+            },
+            RuleAction::Allow => Decision {
+                action: Action::Allow,
+                reason: Reason::WhitelistMatch,
+                alert: false,
+                rule_id,
+            },
+        };
+    }
+
+    // 默认策略（无规则集命中）。
+    crate::log_debug!("filter", "host-only: no ruleset hit; default policy applies");
+    match fc.default_policy {
+        Policy::Allow => Decision {
+            action: Action::Allow,
+            reason: Reason::DefaultPolicy,
+            alert: false,
+            rule_id: None,
+        },
+        Policy::Deny => Decision {
+            action: Action::Deny,
+            reason: Reason::DefaultPolicy,
+            alert: false,
+            rule_id: None,
+        },
+        Policy::Alert => Decision {
+            action: Action::Allow,
+            reason: Reason::DefaultPolicy,
+            alert: true,
+            rule_id: None,
+        },
+        Policy::Ask => Decision {
+            action: Action::Ask,
+            reason: Reason::DefaultPolicy,
+            alert: false,
+            rule_id: None,
+        },
     }
 }
 
@@ -625,6 +739,176 @@ mod tests {
         assert_eq!(d.action, Action::Deny);
         assert_eq!(d.reason, Reason::BlacklistMatch);
         assert_eq!(d.rule_id, None);
+    }
+
+    // TC12（2026-12 ask）：default_policy=ask 且全部规则未命中 →
+    // 决策中间态 Action::Ask（服务层交 ask handler 决议）；规则命中
+    // 时 ask 不触发（正常规则决策）。
+    #[test]
+    fn tc12_default_policy_ask() {
+        let _serial = crate::logging::testing::serial_guard();
+        // 无规则 + default ask → Ask 决策。
+        let conf = fc(Policy::Ask, vec![]);
+        assert_eq!(
+            eval("x.com", "GET", "/", &conf),
+            Decision {
+                rule_id: None,
+                action: Action::Ask,
+                reason: Reason::DefaultPolicy,
+                alert: false
+            }
+        );
+        // 有规则但未命中（host 不符）→ default ask。
+        let conf = fc(
+            Policy::Ask,
+            vec![mk_host_ruleset("a.com", 100, vec![t("*", "*", RuleAction::Allow)])],
+        );
+        assert_eq!(eval("b.com", "GET", "/", &conf).action, Action::Ask);
+        // 规则命中 → 正常决策（ask 不触发）。
+        let conf = fc(
+            Policy::Ask,
+            vec![mk_host_ruleset("a.com", 100, vec![t("*", "*", RuleAction::Deny)])],
+        );
+        assert_eq!(eval("a.com", "GET", "/", &conf).action, Action::Deny);
+    }
+
+    // TC13（2026-12 host-only 求值）：规则集 host 命中取归一化后首条
+    // 规则动作（deny>alert>allow；binaryrules 先于 targetrules）；无规则
+    // 规则集链式继续；全部未命中走 default_policy（含 ask）。
+    #[test]
+    fn tc13_host_only_first_action() {
+        let _serial = crate::logging::testing::serial_guard();
+        // host 命中 + 多动作规则集 → 首条（deny）决策，忽略 method/path。
+        let mut rs = mk_host_ruleset(
+            "a.com",
+            100,
+            vec![
+                t("GET", "/v1/*", RuleAction::Allow),
+                t("*", "*", RuleAction::Alert),
+                t("POST", "/x", RuleAction::Deny),
+            ],
+        );
+        // registry 归一化等价形态（deny → alert → allow）。
+        rs.targetrules.sort_by_key(|t| match t.action {
+            RuleAction::Deny => 0,
+            RuleAction::Alert => 1,
+            RuleAction::Allow => 2,
+        });
+        let conf = fc(Policy::Deny, vec![rs]);
+        // 任意 method/path（规则维度不参与——含规则实际不匹配的形态）
+        // 均取首条动作 deny。
+        for (m, p) in [("GET", "/"), ("POST", "/y"), ("PUT", "/any")] {
+            assert_eq!(
+                evaluate_host_only("a.com", &[], &conf),
+                Decision {
+                    rule_id: None,
+                    action: Action::Deny,
+                    reason: Reason::BlacklistMatch,
+                    alert: false
+                },
+                "method={m} path={p}"
+            );
+        }
+
+        // binaryrules 先于 targetrules：binary deny 优先于 target allow。
+        let mut rs2 = mk_host_ruleset("a.com", 100, vec![t("*", "*", RuleAction::Allow)]);
+        rs2.binaryrules = vec![BinaryRule {
+            path: "/usr/bin/curl".to_string(),
+            action: RuleAction::Deny,
+        }];
+        let conf2 = fc(Policy::Deny, vec![rs2]);
+        assert_eq!(
+            evaluate_host_only("a.com", &[], &conf2).action,
+            Action::Deny
+        );
+
+        // alert 首条 → 放行 + 告警标记。
+        let conf3 = fc(
+            Policy::Deny,
+            vec![mk_host_ruleset("a.com", 100, vec![t("*", "*", RuleAction::Alert)])],
+        );
+        let d = evaluate_host_only("a.com", &[], &conf3);
+        assert_eq!(d.action, Action::Allow);
+        assert!(d.alert);
+
+        // allow 首条 → 白名单语义。
+        let conf4 = fc(
+            Policy::Deny,
+            vec![mk_host_ruleset("a.com", 100, vec![t("GET", "/v1/*", RuleAction::Allow)])],
+        );
+        let d = evaluate_host_only("a.com", &[], &conf4);
+        assert_eq!(d.action, Action::Allow);
+        assert_eq!(d.reason, Reason::WhitelistMatch);
+
+        // 无规则规则集（host 命中但 rules 空）→ 链式继续至 default。
+        let empty_rs = RuleSet {
+            rule_id: None,
+            name: "empty".to_string(),
+            host: HostRule {
+                host_type: HostType::Host,
+                addr: None,
+                context: Some("a.com".to_string()),
+                prio: 100,
+            },
+            targetrules: vec![],
+            binaryrules: vec![],
+            port: None,
+        };
+        let conf5 = fc(Policy::Deny, vec![empty_rs]);
+        assert_eq!(
+            evaluate_host_only("a.com", &[], &conf5),
+            Decision {
+                rule_id: None,
+                action: Action::Deny,
+                reason: Reason::DefaultPolicy,
+                alert: false
+            }
+        );
+
+        // 全部未命中 + default ask → Ask 决策（HTTPS 盲隧道路径触发
+        // ask handler 的求值来源）。
+        let conf6 = fc(Policy::Ask, vec![]);
+        assert_eq!(
+            evaluate_host_only("x.com", &[], &conf6).action,
+            Action::Ask
+        );
+
+        // host.type=ip 维度（DNS 预解析 IP 任一命中——host 匹配含 ip 型）。
+        let conf7 = fc(
+            Policy::Deny,
+            vec![mk_ip_ruleset("10.0.0.0/8", 100, vec![t("*", "*", RuleAction::Deny)])],
+        );
+        let hit = ["10.1.2.3".parse().unwrap()];
+        assert_eq!(
+            evaluate_host_only("cdn.com", &hit, &conf7).action,
+            Action::Deny
+        );
+        let miss = ["192.168.1.1".parse().unwrap()];
+        // 未命中 → default（conf7 default=Deny）。
+        let d = evaluate_host_only("cdn.com", &miss, &conf7);
+        assert_eq!(d.action, Action::Deny);
+        assert_eq!(d.reason, Reason::DefaultPolicy);
+
+        // rule_id 传播（host 命中决策携带规则集标识）。
+        let mut hit_rs = mk_host_ruleset("a.com", 100, vec![t("*", "*", RuleAction::Deny)]);
+        hit_rs.rule_id = Some("rule-h-001".to_string());
+        let conf8 = fc(Policy::Deny, vec![hit_rs]);
+        let d = evaluate_host_only("a.com", &[], &conf8);
+        assert_eq!(d.rule_id.as_deref(), Some("rule-h-001"));
+
+        // prio 序：高 prio 规则集先决策（host-only 同链式序——入参为
+        // registry 归一化后的降序形态）。
+        let conf9 = fc(
+            Policy::Deny,
+            vec![
+                mk_host_ruleset("dual.com", 300, vec![t("*", "*", RuleAction::Deny)]),
+                mk_host_ruleset("dual.com", 100, vec![t("*", "*", RuleAction::Allow)]),
+            ],
+        );
+        assert_eq!(
+            evaluate_host_only("dual.com", &[], &conf9).action,
+            Action::Deny
+        );
     }
 
     // TC11（2026-11 百分号编码防绕过）：两形式求值——deny 规则经解码
