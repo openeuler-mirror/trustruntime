@@ -135,6 +135,7 @@ dependencies = [
  "agentsandbox-proxy",
  "agentsandbox-security",
  "anyhow",
+ "async-trait",
  "libc",
  "serde",
  "serde_json",

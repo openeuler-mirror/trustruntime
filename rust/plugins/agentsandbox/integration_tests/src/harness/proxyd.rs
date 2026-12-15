@@ -30,6 +30,12 @@ pub struct ProxyEnv {
     pub sock_path: PathBuf,
     pub ca_cert: PathBuf,
     pub ca_key: PathBuf,
+    /// 系统级开关注入（2026-12）：Some(false) → AGENTSANDBOX_DECRYPT_ENABLED=false
+    /// （降级模式）；None → 不设 env（库默认 true——行为零差异）。
+    pub decrypt_enabled: Option<bool>,
+    /// ask 决策注入（2026-12）：Some("deny") → AGENTSANDBOX_ASK_ACTION=deny
+    /// （内置 handler 拒绝——负例测试）；None → 不设 env（默认 allow 放行）。
+    pub ask_action: Option<String>,
 }
 
 impl ProxyEnv {
@@ -42,6 +48,25 @@ impl ProxyEnv {
             sock_path: sock_path.to_path_buf(),
             ca_cert: ca_cert.to_path_buf(),
             ca_key: ca_key.to_path_buf(),
+            decrypt_enabled: None,
+            ask_action: None,
+        }
+    }
+
+    /// 降级模式变体（2026-12）：decrypt_enabled=false 注入。
+    pub fn p4_decrypt_off(sock_path: &Path, ca_cert: &Path, ca_key: &Path) -> Self {
+        Self {
+            decrypt_enabled: Some(false),
+            ..Self::p4(sock_path, ca_cert, ca_key)
+        }
+    }
+
+    /// ask 拒绝决策变体（2026-12）：AGENTSANDBOX_ASK_ACTION=deny 注入
+    ///（负例——内置 handler 拒绝）。
+    pub fn p4_ask_deny(sock_path: &Path, ca_cert: &Path, ca_key: &Path) -> Self {
+        Self {
+            ask_action: Some("deny".to_string()),
+            ..Self::p4(sock_path, ca_cert, ca_key)
         }
     }
 }
@@ -73,8 +98,16 @@ impl ProxyProc {
             )
             .env("AGENTSANDBOX_PROXY_SOCK", &env.sock_path)
             .env("AGENTSANDBOX_CA_CERT_PATH", &env.ca_cert)
-            .env("AGENTSANDBOX_CA_KEY_PATH", &env.ca_key)
-            .stdin(Stdio::null())
+            .env("AGENTSANDBOX_CA_KEY_PATH", &env.ca_key);
+        // 系统级开关注入（2026-12）：None → 不设 env（库默认）。
+        if let Some(v) = env.decrypt_enabled {
+            cmd.env("AGENTSANDBOX_DECRYPT_ENABLED", v.to_string());
+        }
+        // ask 决策注入：None → 不设 env（handler 默认 allow 放行）。
+        if let Some(v) = &env.ask_action {
+            cmd.env("AGENTSANDBOX_ASK_ACTION", v);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 

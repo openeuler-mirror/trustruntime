@@ -38,9 +38,11 @@
 
 use agentsandbox_tests::assertion;
 use agentsandbox_tests::assertion::security::wait_event;
+use agentsandbox_tests::harness::certlab::LabPki;
 use agentsandbox_tests::harness::env_probe;
 use agentsandbox_tests::harness::orchestrator::{ControllerEnv, ControllerMode, ControllerProc};
 use agentsandbox_tests::harness::policy::Policy;
+use agentsandbox_tests::harness::proxyd::{ProxyEnv, ProxyProc};
 use agentsandbox_tests::harness::workload;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -356,6 +358,280 @@ fn redirect_to_dead_proxy_gives_econnrefused() {
     drop(ctrl);
     target.stop_and_join();
     println!("redirect_dead 全绿：改道+ECONNREFUSED 对照证据 + redirect 事件落盘");
+}
+
+/// 读取某段 curl 的完成序与状态码（rcN 为 curl 完成标志——先等 rc 再读
+/// code，防重定向建空文件的竞态）。
+fn stage_rc_code(shell: &workload::ScopeShell, stage: u8) -> (String, String) {
+    let rc = shell.read_aux(&format!("rc{stage}")).expect("等段 rc 超时");
+    let code = shell
+        .read_aux(&format!("code{stage}"))
+        .expect("等段 code 超时");
+    (rc, code)
+}
+
+/// 场景 F（2026-12）：`decrypt_enabled=false` 降级模式——明文非 CONNECT
+/// 全放过。deny 策略经 refresh_policy 真链下发但**不得执法**（降级模式
+/// 唯一执法点 = CONNECT，本场景为 http GET）：被测段 200 + proxy 零 deny
+/// 审计 + `bypass forward (decrypt disabled)` 运行日志。
+#[test]
+fn decrypt_off_http_bypass() {
+    let _guard = ebpf_lock();
+    if !env_or_skip("decrypt_off_http") {
+        return;
+    }
+    // 8443 占用守卫（真 proxy 在跑 = 抢端口，SKIP 而非红灯）。
+    match std::net::TcpListener::bind("127.0.0.1:8443") {
+        Ok(l) => drop(l),
+        Err(e) => {
+            println!("SKIP decrypt_off_http：8443 被占用（真实例在跑？）：{e}");
+            return;
+        }
+    }
+
+    let (addr, target) = workload::spawn_local_target(8).expect("起本地目标失败");
+    let base = tempfile::tempdir().expect("tempdir");
+    // 真 proxy_proc（降级模式：AGENTSANDBOX_DECRYPT_ENABLED=false）。
+    let pki = LabPki::generate();
+    let (ca_cert, ca_key) = pki.write_ca_files(base.path()).expect("写 CA 文件失败");
+    let proxy_sock = base.path().join("proxy.sock");
+    let mut proxy = ProxyProc::spawn(ProxyEnv::p4_decrypt_off(&proxy_sock, &ca_cert, &ca_key))
+        .expect("spawn proxy_proc 失败");
+
+    // 状态码壳（断言面 403/200——deny 放行语义）。
+    let shell =
+        workload::ScopeShell::spawn_http_code("p4decoff", addr.port()).expect("起 scope 失败");
+    let (rc0, code0) = stage_rc_code(&shell, 0);
+    assert_eq!(code0, "200", "未注册直连基线应 200（rc0={rc0}）");
+
+    let inode = shell.cgroup_inode().expect("读 scope inode 失败");
+    let policy = Policy::redirect_to_proxy("127.0.0.1", addr.port()).with_proxy_default("deny");
+    let config_dir = base.path().join("config");
+    std::fs::create_dir_all(&config_dir).expect("mkdir config 失败");
+    let config_path = config_dir.join("p4decoff.toml");
+    policy.write(&config_path).expect("写配置失败");
+
+    let ctrl = spawn_real_controller(&base, &policy, "p4decoff.toml");
+    register_ok(&ctrl, inode, &config_path);
+
+    // 被测段：deny 策略在降级模式下不得执法（非 CONNECT 放过）。
+    shell.signal("registered").expect("发 registered 失败");
+    let (rc1, code1) = stage_rc_code(&shell, 1);
+    assert_eq!(
+        code1, "200",
+        "降级模式 deny 不得执法（非 CONNECT 全放过）；rc1={rc1}"
+    );
+
+    // proxy 证据：bypass 运行日志在岗 + deny 审计缺席。
+    let lines = proxy.stderr_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("bypass forward (decrypt disabled)")),
+        "proxy stderr 应含 bypass 运行日志，实际尾部：\n{}",
+        lines
+            .iter()
+            .rev()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("\"action\":\"deny\"")),
+        "降级模式明文请求不得产出 deny 审计（非 CONNECT 不求值不审计）"
+    );
+
+    // 反注册 → 改道消失 → 直连复通（对照组）。
+    let resp = ctrl
+        .registrar()
+        .unregister(inode)
+        .expect("反注册协议层应 ok");
+    assert_eq!(resp.status, "ok");
+    shell.signal("released").expect("发 released 失败");
+    let (_rc2, code2) = stage_rc_code(&shell, 2);
+    assert_eq!(code2, "200", "反注册后应直连复通");
+
+    shell.finish().expect("壳收尾失败");
+    drop(ctrl);
+    proxy.stop();
+    target.stop_and_join();
+    println!("decrypt_off_http 全绿：deny 不生效 + 200 + bypass 日志 + 零 deny 审计");
+}
+
+/// 场景 G（2026-12）：ask 模式经真 proxy_proc——`default_policy=ask` 经
+/// refresh_policy 真链下发 + proxy_proc 内置 ask handler（env 默认
+/// **allow——决策放行**）：被测段 200 + 审计 `reason=ask` + handler
+/// 决策日志。
+#[test]
+fn ask_allow_via_proxy_proc() {
+    let _guard = ebpf_lock();
+    if !env_or_skip("ask_allow") {
+        return;
+    }
+    // 8443 占用守卫（真 proxy 在跑 = 抢端口，SKIP 而非红灯）。
+    match std::net::TcpListener::bind("127.0.0.1:8443") {
+        Ok(l) => drop(l),
+        Err(e) => {
+            println!("SKIP ask_allow：8443 被占用（真实例在跑？）：{e}");
+            return;
+        }
+    }
+
+    let (addr, target) = workload::spawn_local_target(8).expect("起本地目标失败");
+    let base = tempfile::tempdir().expect("tempdir");
+    // 真 proxy_proc（默认模式 + ask handler 默认放行——env 未设即 allow）。
+    let pki = LabPki::generate();
+    let (ca_cert, ca_key) = pki.write_ca_files(base.path()).expect("写 CA 文件失败");
+    let proxy_sock = base.path().join("proxy.sock");
+    let mut proxy = ProxyProc::spawn(ProxyEnv::p4(&proxy_sock, &ca_cert, &ca_key))
+        .expect("spawn proxy_proc 失败");
+
+    let shell = workload::ScopeShell::spawn_http_code("p4ask", addr.port()).expect("起 scope 失败");
+    let (rc0, code0) = stage_rc_code(&shell, 0);
+    assert_eq!(code0, "200", "未注册直连基线应 200（rc0={rc0}）");
+
+    let inode = shell.cgroup_inode().expect("读 scope inode 失败");
+    // default_policy=ask（config crate 已放行 "ask"——TOML 真链下发）。
+    let policy = Policy::redirect_to_proxy("127.0.0.1", addr.port()).with_proxy_default("ask");
+    let config_dir = base.path().join("config");
+    std::fs::create_dir_all(&config_dir).expect("mkdir config 失败");
+    let config_path = config_dir.join("p4ask.toml");
+    policy.write(&config_path).expect("写配置失败");
+
+    let ctrl = spawn_real_controller(&base, &policy, "p4ask.toml");
+    register_ok(&ctrl, inode, &config_path);
+
+    // 被测段：全部规则未命中 → default ask → handler 放行 → 转发 200。
+    shell.signal("registered").expect("发 registered 失败");
+    let (rc1, code1) = stage_rc_code(&shell, 1);
+    assert_eq!(code1, "200", "ask 决议放行后应转发成功；rc1={rc1}");
+
+    // proxy 证据：handler 决策日志 + 审计 reason=ask（serde snake_case）。
+    let lines = proxy.stderr_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("ask decision:")),
+        "proxy stderr 应含 ask handler 决策日志，实际尾部：\n{}",
+        lines
+            .iter()
+            .rev()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("\"reason\":\"ask\"")),
+        "proxy stderr 应含 ask 决议审计（reason=ask）"
+    );
+
+    // 反注册 → 复通（对照组）。
+    let resp = ctrl
+        .registrar()
+        .unregister(inode)
+        .expect("反注册协议层应 ok");
+    assert_eq!(resp.status, "ok");
+    shell.signal("released").expect("发 released 失败");
+    let (_rc2, code2) = stage_rc_code(&shell, 2);
+    assert_eq!(code2, "200");
+
+    shell.finish().expect("壳收尾失败");
+    drop(ctrl);
+    proxy.stop();
+    target.stop_and_join();
+    println!("ask_allow 全绿：ask 决议放行 + 200 + reason=ask 审计 + handler 日志");
+}
+
+/// 场景 H（2026-12）：ask 模式**拒绝负例**——`AGENTSANDBOX_ASK_ACTION=deny`
+/// 装配（proxy_proc 内置 handler 决策拒绝）+ `default_policy=ask` 真链下发：
+/// 被测段 403 + 审计 `"action":"deny"` + `"reason":"ask"` + 决策日志 `-> Deny`
+/// ——放行（场景 G）与拒绝（本场景）共同闭环 ask 决策面。
+#[test]
+fn ask_deny_via_proxy_proc() {
+    let _guard = ebpf_lock();
+    if !env_or_skip("ask_deny") {
+        return;
+    }
+    // 8443 占用守卫（真 proxy 在跑 = 抢端口，SKIP 而非红灯）。
+    match std::net::TcpListener::bind("127.0.0.1:8443") {
+        Ok(l) => drop(l),
+        Err(e) => {
+            println!("SKIP ask_deny：8443 被占用（真实例在跑？）：{e}");
+            return;
+        }
+    }
+
+    let (addr, target) = workload::spawn_local_target(8).expect("起本地目标失败");
+    let base = tempfile::tempdir().expect("tempdir");
+    // 真 proxy_proc（内置 ask handler 决策拒绝——AGENTSANDBOX_ASK_ACTION=deny）。
+    let pki = LabPki::generate();
+    let (ca_cert, ca_key) = pki.write_ca_files(base.path()).expect("写 CA 文件失败");
+    let proxy_sock = base.path().join("proxy.sock");
+    let mut proxy = ProxyProc::spawn(ProxyEnv::p4_ask_deny(&proxy_sock, &ca_cert, &ca_key))
+        .expect("spawn proxy_proc 失败");
+
+    let shell =
+        workload::ScopeShell::spawn_http_code("p4askdeny", addr.port()).expect("起 scope 失败");
+    let (rc0, code0) = stage_rc_code(&shell, 0);
+    assert_eq!(code0, "200", "未注册直连基线应 200（rc0={rc0}）");
+
+    let inode = shell.cgroup_inode().expect("读 scope inode 失败");
+    let policy = Policy::redirect_to_proxy("127.0.0.1", addr.port()).with_proxy_default("ask");
+    let config_dir = base.path().join("config");
+    std::fs::create_dir_all(&config_dir).expect("mkdir config 失败");
+    let config_path = config_dir.join("p4askdeny.toml");
+    policy.write(&config_path).expect("写配置失败");
+
+    let ctrl = spawn_real_controller(&base, &policy, "p4askdeny.toml");
+    register_ok(&ctrl, inode, &config_path);
+
+    // 被测段：default ask → handler 拒绝 → 403。
+    shell.signal("registered").expect("发 registered 失败");
+    let (rc1, code1) = stage_rc_code(&shell, 1);
+    assert_eq!(
+        code1, "403",
+        "ask 决议拒绝后应 403（handler deny）；rc1={rc1}"
+    );
+
+    // proxy 证据：拒绝决策日志 + ask 拒绝审计。
+    let lines = proxy.stderr_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("ask decision:") && l.contains("Deny")),
+        "proxy stderr 应含 ask 拒绝决策日志（-> Deny），实际尾部：\n{}",
+        lines
+            .iter()
+            .rev()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("\"action\":\"deny\"") && l.contains("\"reason\":\"ask\"")),
+        "ask 拒绝应产出 deny 审计（reason=ask）"
+    );
+    // 目标零到达（拒绝不留旁路）：本地目标无多余连接——由 code=403 与
+    // 审计共同钉住（LocalTarget 不计数，此处不额外断言）。
+
+    // 反注册 → 复通（对照组：改道消失后直连）。
+    let resp = ctrl
+        .registrar()
+        .unregister(inode)
+        .expect("反注册协议层应 ok");
+    assert_eq!(resp.status, "ok");
+    shell.signal("released").expect("发 released 失败");
+    let (_rc2, code2) = stage_rc_code(&shell, 2);
+    assert_eq!(code2, "200");
+
+    shell.finish().expect("壳收尾失败");
+    drop(ctrl);
+    proxy.stop();
+    target.stop_and_join();
+    println!("ask_deny 全绿：ask 决议拒绝 + 403 + reason=ask 审计 + Deny 决策日志");
 }
 
 /// bpftool 诊断面：根 cgroup 挂接表（进程死后内核态证据，D/E 场景用）。
