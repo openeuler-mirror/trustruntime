@@ -107,6 +107,11 @@ GATE_STEPS = [
         ["test", "-p", PKG, "--test", "management_lifecycle"],
         {},
     ),
+    (
+        "gate: bind_listener 绑定流（真 proxy_proc，无 eBPF 前置）",
+        ["test", "-p", PKG, "--test", "bind_listener_scenario"],
+        {},
+    ),
 ]
 FULL_STEPS = [
     ("full: 数据面（真 eBPF）", ["test", "-p", PKG, "--test", "data_plane"], {}),

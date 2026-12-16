@@ -26,13 +26,11 @@
 //! - **出站**：`http_proxy`/`https_proxy` 设置时经上游转发，未设直连。
 
 use agentsandbox_proxy::facade::{
-    proxy_init, register_ask_handler, register_identity_resolver, register_log_sink,
-    set_system_config,
+    bind_listener, proxy_init, register_ask_handler, register_identity_resolver,
+    register_log_sink, set_system_config,
 };
 use agentsandbox_proxy::logging::{LogEvent, LogSinkError};
-use agentsandbox_proxy::model::{
-    CaCert, ContainerEndpoint, InferenceRoute, ProxyConfig, SystemConfig,
-};
+use agentsandbox_proxy::model::{CaCert, InferenceRoute, ListenSpec, ProxyConfig, SystemConfig};
 use agentsandbox_proxy::registry::Resolver;
 use agentsandbox_proxy_proc::{
     create_ebpf_resolver, set_global_ca, ConfigReceiver, ProcAskHandler,
@@ -51,7 +49,7 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    // tokio runtime（multi-thread，IO + time driver）：`proxy_init` 的
+    // tokio runtime（multi-thread，IO + time driver）：`bind_listener` 的
     // `TcpListener::from_std` 注册与 `tokio::spawn`（serve 任务）隐式
     // 要求当前线程处于 runtime 上下文——缺失时 from_std 直接 panic
     //（"must be called from the context of a Tokio 1.x runtime"，
@@ -197,19 +195,27 @@ fn start_proxy(config: &ProxyProcConfig) -> anyhow::Result<()> {
         }
     }
     let proxy_config = ProxyConfig {
-        forwarding: ContainerEndpoint {
-            ip: config.listen_ip,
-            port: config.listen_port,
-        },
         inference_routes: config.inference_route.iter().cloned().collect(),
         // 推理库初始化载体（AR-005）：env AGENT_ROUTER_CONFIG_DIR → 指定
         // 目录；未设 → None（proxy_init 内 init_default——内嵌默认配置）。
         router_config_dir: config.agent_router_config_dir.clone(),
     };
     proxy_init(&proxy_config).map_err(|e| anyhow::anyhow!("proxy_init failed: {:?}", e))?;
+    // 端口绑定（2026-12 职责拆分）：proxy_init 只装配，绑定由
+    // bind_listener 承担——Fixed 单地址（env LISTEN_ADDR/PORT）。
+    let spec = ListenSpec::Fixed(vec![std::net::SocketAddr::new(
+        config.listen_ip,
+        config.listen_port,
+    )]);
+    let bound = bind_listener(spec).map_err(|e| anyhow::anyhow!("bind_listener failed: {e}"))?;
+    let bound_list = bound
+        .iter()
+        .map(|a| a.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     eprintln!(
-        "[INFO] proxy_proc started, forwarding on {}:{}, config socket: {}",
-        config.listen_ip, config.listen_port, config.proxy_sock
+        "[INFO] proxy_proc started, listening on {}, config socket: {}",
+        bound_list, config.proxy_sock
     );
     Ok(())
 }

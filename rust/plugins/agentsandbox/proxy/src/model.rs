@@ -677,14 +677,34 @@ pub struct CaCert {
     pub key_pem: Vec<u8>,
 }
 
-/// 容器监听端点（`{ip, port}`——纯地址形态；连接身份（policy_key）经
-/// [`crate::registry::Resolver`] 连接级运行时解析，零静态配置）。
-#[derive(Debug, Clone)]
-pub struct ContainerEndpoint {
-    /// 监听 IP（支持 IPv4/IPv6）。
-    pub ip: std::net::IpAddr,
-    /// 监听端口（1-65535）。
-    pub port: u16,
+/// 监听绑定规格（[`crate::facade::bind_listener`] 入参；两种模式二选一，
+/// 不混合）：
+/// - [`ListenSpec::Fixed`]：固定地址列表——逐个 bind，任一失败回滚本次
+///   已 bind 端口；
+/// - [`ListenSpec::Range`]：端口范围——自 `port_start` 升序逐个尝试
+///   （跳过被占用端口），bind 满 `max_bind` 个为止；范围内可用端口
+///   不足 `max_bind` 或非占用类 bind 错误 → 回滚。
+///
+/// 重复调用 [`crate::facade::bind_listener`] 覆盖旧绑定（关闭旧
+/// listener 停止 accept，存量连接自然排空）；返回按端口号升序的实际
+/// 绑定地址列表——调用方据此构建 port→policy_key 映射（连接级身份
+/// 解析经 [`crate::registry::Resolver`] 的 target 入参按端口区分）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ListenSpec {
+    /// 固定监听地址列表（≥1 个；地址端口须非 0、无重复）。
+    Fixed(Vec<std::net::SocketAddr>),
+    /// 端口范围监听（单一 IP，升序扫描）。
+    Range {
+        /// 监听 IP 地址（IPv4/IPv6）。
+        ip: std::net::IpAddr,
+        /// 端口范围起始（1-65535；≤ port_end）。
+        port_start: u16,
+        /// 端口范围结束（1-65535；≥ port_start）。
+        port_end: u16,
+        /// 范围内最多 bind 的端口数（≥1；≤ 范围长度）。
+        max_bind: usize,
+    },
 }
 
 /// 上游转发代理端点（`{host, port}`——出站目标连接经上游 HTTP 代理
@@ -726,10 +746,12 @@ pub struct ResolverOutput {
 /// proxy 初始化配置（[`crate::facade::proxy_init`] 入参；单容器实现 +
 /// 多容器扩展预留——连接身份（policy_key）经 [`crate::registry::Resolver`]
 /// 连接级运行时解析，不经静态配置）。
+///
+/// 2026-12 职责拆分：proxy_init 只做装配（推理库初始化 / 上游代理 env
+/// 解析 / serve 上下文构建），**不再绑定监听端口**——端口绑定职能由
+/// [`crate::facade::bind_listener`]（[`ListenSpec`]）独立承担。
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
-    /// 转发流量接收端点（接入完整服务管道：MITM/过滤/审计/转发）。
-    pub forwarding: ContainerEndpoint,
     /// 推理路由列表（host+url 精确匹配；命中的请求旁通过滤引擎，
     /// 交推理路由外部库裁决——AR-005）。
     pub inference_routes: Vec<InferenceRoute>,

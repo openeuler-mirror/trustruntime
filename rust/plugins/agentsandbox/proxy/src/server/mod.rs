@@ -21,7 +21,7 @@
 //! 统一服务路径（双场景合并：端口监听 + 当前全局配置）：
 //!
 //! ```text
-//! accept（Semaphore(16) 并发上限）→ 连接身份解析（resolver 回调：
+//! accept（Semaphore(16) 并发上限——进程级全局，多监听共享）→ 连接身份解析（resolver 回调：
 //!   source/target/protocol → policy_key + binary_path，连接级缓存）
 //!   → 首字节嗅探 → MITM TLS 终止（SNI 捕获/动态证书/ALPN[h2,http/1.1]）
 //!   → hyper auto server → 每请求/每流：
@@ -137,6 +137,10 @@ pub struct ServeContext {
     /// （`agentsandbox_inference::default_router`——init 过则 AgentRouter，
     /// 否则 mock Forward））。
     pub inference_router: Arc<dyn InferenceRouter>,
+    /// 连接并发许可（**进程级全局 16**，D3——2026-12 多监听共享）：
+    /// 同一 ServeContext 派生的全部 serve 任务（每监听端口一个）共享
+    /// 同一组许可，全进程并发上限恒 16（原单监听局部信号量上提）。
+    pub permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl ServeContext {
@@ -161,6 +165,7 @@ impl ServeContext {
             inference_router: Arc::new(crate::inference_uds::UdsRouteDispatcher::new(
                 agentsandbox_inference::default_router(),
             )),
+            permits: Arc::new(tokio::sync::Semaphore::new(16)),
         }
     }
 
@@ -185,13 +190,14 @@ impl ServeContext {
     }
 }
 
-/// accept 循环：并发上限 16（D3），每连接身份解析 + MITM + hyper 服务。
+/// accept 循环：并发上限 16（D3，**进程级全局**——许可位于
+/// [`ServeContext::permits`]，多监听场景全部 serve 任务共享同组许可）。
 ///
-/// 由 [`crate::facade`] 的 proxy_init 自动 spawn。返回 ()——serve 循环
-/// 仅因 listener 关闭/致命错误退出。
+/// 由 [`crate::facade`] 的 bind_listener 自动 spawn（每监听端口一个
+/// serve 任务）。返回 ()——serve 循环仅因 listener 关闭/致命错误退出。
 pub async fn serve(listener: TcpListener, ctx: Arc<ServeContext>) {
-    // 并发上限 16（D3：Semaphore 许可）。
-    let permits = Arc::new(tokio::sync::Semaphore::new(16));
+    // 并发许可（进程级共享——见 ServeContext::permits 字段注释）。
+    let permits = ctx.permits.clone();
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(x) => x,
