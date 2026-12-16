@@ -40,6 +40,9 @@ fn is_policy_rejection(reason: Reason) -> bool {
             | Reason::BinaryNotFound
             | Reason::InferenceRoute
             | Reason::MalformedPath
+            | Reason::Ask
+            | Reason::AskHandlerMissing
+            | Reason::AskTimeout
     )
 }
 
@@ -97,14 +100,18 @@ mod tests {
     // reason→状态码映射表（403/502/503 全覆盖）。
     #[test]
     fn reason_to_status_mapping() {
-        // 403：策略拒绝类。
-        for reason in [
-            Reason::WhitelistMatch,
-            Reason::BlacklistMatch,
-            Reason::DefaultPolicy,
-            Reason::BinaryNotFound,
-            Reason::InferenceRoute,
-        ] {
+    // 403：策略拒绝类。
+    for reason in [
+        Reason::WhitelistMatch,
+        Reason::BlacklistMatch,
+        Reason::DefaultPolicy,
+        Reason::BinaryNotFound,
+        Reason::InferenceRoute,
+        // ask 三值（2026-12）：决议 deny / handler 缺失 / 超时均 403。
+        Reason::Ask,
+        Reason::AskHandlerMissing,
+        Reason::AskTimeout,
+    ] {
             assert_eq!(block_status(reason), StatusCode::FORBIDDEN, "{reason:?}");
         }
         // 502：目标出站失败类。

@@ -24,8 +24,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
+use crate::ask::ActionAskHandler;
 use crate::error::{CaError, ConfigError};
-use crate::model::{CaCert, FilterConfig, Protocol, ResolverOutput};
+use crate::model::{CaCert, FilterConfig, Protocol, ResolverOutput, SystemConfig};
 
 /// 连接身份解析回调（K7，2026-09-05 重定义）：入参
 /// `(source, target, protocol)`——发起方地址、本地监听地址、连接协议；
@@ -49,6 +50,12 @@ pub struct Registry {
     cas: RwLock<HashMap<String, CaCert>>,
     /// 连接身份解析回调（进程级单份；重复注册覆盖）。
     resolver: RwLock<Option<Resolver>>,
+    /// 系统级配置（进程级单份，2026-12；默认 = 现状行为——热更新
+    /// 即时生效：服务管道按请求/按连接实时读取快照）。
+    system: RwLock<SystemConfig>,
+    /// ask 异步询问回调（进程级单份，2026-12；重复注册覆盖；
+    /// None = 未注册——ask 决策 fail-closed deny）。
+    ask_handler: RwLock<Option<Arc<dyn ActionAskHandler>>>,
     config_validator: Option<ConfigValidator>,
     ca_validator: Option<CaValidator>,
 }
@@ -66,6 +73,8 @@ impl Registry {
             configs: RwLock::new(HashMap::new()),
             cas: RwLock::new(HashMap::new()),
             resolver: RwLock::new(None),
+            system: RwLock::new(SystemConfig::default()),
+            ask_handler: RwLock::new(None),
             config_validator: None,
             ca_validator: None,
         }
@@ -181,6 +190,35 @@ impl Registry {
     /// 取当前 连接身份解析回调。
     pub fn identity_resolver(&self) -> Option<Resolver> {
         crate::lock_util::recovered(self.resolver.read(), "registry").clone()
+    }
+
+    /// 设置系统级配置（2026-12，进程级全局开关——整体覆盖）。
+    ///
+    /// 热更新即时生效：服务管道按请求/按连接实时读取快照（无缓存
+    /// 订阅——配置面低频，读锁开销可忽略）。
+    pub fn set_system_config(&self, config: SystemConfig) {
+        crate::log_info!(
+            "registry",
+            "system config updated: decrypt_enabled={} ask_timeout_ms={}",
+            config.feature_config.decrypt_enabled,
+            config.ask_timeout_ms
+        );
+        *crate::lock_util::recovered(self.system.write(), "registry") = config;
+    }
+
+    /// 取系统级配置快照（默认 = 现状行为）。
+    pub fn system_config(&self) -> SystemConfig {
+        crate::lock_util::recovered(self.system.read(), "registry").clone()
+    }
+
+    /// 注册 ask 异步询问回调（2026-12）：重复注册覆盖。
+    pub fn register_ask_handler(&self, handler: Arc<dyn ActionAskHandler>) {
+        *crate::lock_util::recovered(self.ask_handler.write(), "registry") = Some(handler);
+    }
+
+    /// 取当前 ask 异步询问回调（None = 未注册——ask 决策 fail-closed）。
+    pub fn ask_handler(&self) -> Option<Arc<dyn ActionAskHandler>> {
+        crate::lock_util::recovered(self.ask_handler.read(), "registry").clone()
     }
 }
 
@@ -497,5 +535,72 @@ mod tests {
         );
         // 原 fc 不被修改（归一化发生在存储副本上）。
         assert_eq!(fc.rule_list[0].name, "low");
+    }
+
+    // 系统级配置（2026-12）：默认 = 现状行为（单开关 true + 默认
+    // ask 超时）；set 覆盖 + 快照读取。
+    //（串行锁：set 路径发出全局 info 日志——与 logging 计数测试互斥。）
+    #[test]
+    fn system_config_set_and_query() {
+        let _serial = crate::logging::testing::serial_guard();
+        let reg = Registry::new();
+        // 默认。
+        let d = reg.system_config();
+        assert!(d.feature_config.decrypt_enabled);
+        assert_eq!(d.ask_timeout_ms, 300_000);
+        // 覆盖。
+        reg.set_system_config(SystemConfig {
+            feature_config: crate::model::FeatureConfig {
+                decrypt_enabled: false,
+            },
+            ask_timeout_ms: 1_000,
+        });
+        let got = reg.system_config();
+        assert!(!got.feature_config.decrypt_enabled);
+        assert_eq!(got.ask_timeout_ms, 1_000);
+    }
+
+    // ask handler 注册（2026-12）：未注册 None；注册覆盖（后注册生效）。
+    #[test]
+    fn ask_handler_registration() {
+        let reg = Registry::new();
+        assert!(reg.ask_handler().is_none());
+
+        /// 计数 handler（覆盖语义断言用）。
+        struct Counting {
+            tag: &'static str,
+        }
+        #[async_trait::async_trait]
+        impl ActionAskHandler for Counting {
+            async fn ask(&self, req: crate::ask::ActionAskRequest) -> crate::ask::ActionAskResponse {
+                crate::ask::ActionAskResponse {
+                    action: crate::ask::AskAction::Allow,
+                    reason: format!("{}:{}", self.tag, req.policy_key),
+                }
+            }
+        }
+        reg.register_ask_handler(Arc::new(Counting { tag: "first" }));
+        reg.register_ask_handler(Arc::new(Counting { tag: "second" }));
+        let handler = reg.ask_handler().expect("registered");
+        // 同步侧仅校验持有（异步调用语义在 e2e 层覆盖）。
+        let req = crate::ask::ActionAskRequest {
+            connection: crate::ask::ConnectionInfo {
+                source: "10.0.0.1:40000".parse().unwrap(),
+                target: "127.0.0.1:19443".parse().unwrap(),
+                protocol: Protocol::Tcp,
+            },
+            request: crate::ask::RequestInfo {
+                domain: "a.com".to_string(),
+                method: "GET".to_string(),
+                url_path: "/".to_string(),
+            },
+            policy_key: "c1".to_string(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let resp = rt.block_on(handler.ask(req));
+        assert_eq!(resp.action, crate::ask::AskAction::Allow);
+        assert_eq!(resp.reason, "second:c1");
     }
 }

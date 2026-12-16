@@ -100,12 +100,17 @@ enum ProxySection {
     Allow,
     Deny,
     Absent,
+    /// default_policy=ask（2026-12——ask 决议场景）。
+    Ask,
 }
 
 enum ShellKind {
     Https,
     NoSni,
     HostOverride,
+    /// 显式 CONNECT 变体（2026-12）：curl -x 直连 proxy 端口——降级模式
+    /// CONNECT 执法点场景专用（身份经 sockops 流表解析）。
+    ConnectForm,
 }
 
 /// HTTPS 混沌场景底座：一次装配全链（CA → chaos → proxy_proc → controller →
@@ -134,6 +139,30 @@ impl HttpsRig {
         kind: UpKind<'_>,
         proxy_section: ProxySection,
         shell_kind: ShellKind,
+    ) -> Self {
+        Self::spawn_with_mode(tag, pki, kind, proxy_section, shell_kind, false)
+    }
+
+    /// 降级模式变体（2026-12）：AGENTSANDBOX_DECRYPT_ENABLED=false——
+    /// 不解密 + 仅 host 维度求值 + 仅处理 CONNECT。
+    fn spawn_decrypt_off(
+        tag: &str,
+        pki: &LabPki,
+        kind: UpKind<'_>,
+        proxy_section: ProxySection,
+        shell_kind: ShellKind,
+    ) -> Self {
+        Self::spawn_with_mode(tag, pki, kind, proxy_section, shell_kind, true)
+    }
+
+    /// 通用装配（decrypt_off：系统级开关注入形态）。
+    fn spawn_with_mode(
+        tag: &str,
+        pki: &LabPki,
+        kind: UpKind<'_>,
+        proxy_section: ProxySection,
+        shell_kind: ShellKind,
+        decrypt_off: bool,
     ) -> Self {
         let base = tempfile::tempdir().expect("tempdir");
         let ca_dir = base.path().join("ca");
@@ -165,8 +194,12 @@ impl HttpsRig {
         // proxy_proc 先起（controller 注册时会经 UDS 下发 refresh_policy；
         // eBPF map pin 顺序无关——proxy 侧懒打开）。
         let proxy_sock = base.path().join("proxy.sock");
-        let proxy = ProxyProc::spawn(ProxyEnv::p4(&proxy_sock, &ca_cert, &ca_key))
-            .expect("spawn proxy_proc 失败");
+        let proxy_env = if decrypt_off {
+            ProxyEnv::p4_decrypt_off(&proxy_sock, &ca_cert, &ca_key)
+        } else {
+            ProxyEnv::p4(&proxy_sock, &ca_cert, &ca_key)
+        };
+        let proxy = ProxyProc::spawn(proxy_env).expect("spawn proxy_proc 失败");
 
         // controller Real：加载 eBPF（含 sockops pin cgroup_lookup_map）。
         let ctrl = ControllerProc::spawn(ControllerEnv::full(base.path()), ControllerMode::Real)
@@ -177,6 +210,9 @@ impl HttpsRig {
             ShellKind::Https => ScopeShell::spawn_https(tag, chaos_port, &ca_cert),
             ShellKind::NoSni => ScopeShell::spawn_no_sni(tag, chaos_port),
             ShellKind::HostOverride => ScopeShell::spawn_host_override(tag, chaos_port, &ca_cert),
+            ShellKind::ConnectForm => {
+                ScopeShell::spawn_connect_form(tag, chaos_port, &ca_cert, 8443)
+            }
         }
         .expect("起 scope 壳失败");
 
@@ -192,6 +228,9 @@ impl HttpsRig {
                 Policy::redirect_to_proxy("127.0.0.1", chaos_port).with_proxy_default("deny")
             }
             ProxySection::Absent => Policy::redirect_to_proxy("127.0.0.1", chaos_port),
+            ProxySection::Ask => {
+                Policy::redirect_to_proxy("127.0.0.1", chaos_port).with_proxy_default("ask")
+            }
         };
         let config_dir = base.path().join("config");
         std::fs::create_dir_all(&config_dir).expect("mkdir config");
@@ -729,9 +768,7 @@ fn proxy_killed_midflight_existing_connections() {
         "【发现】存量连接死亡形态：rc={} code={} err={}",
         s1.rc, s1.code, s1.err
     );
-    println!(
-        "【发现】死亡传播时延：{death_latency:?}（<10s = 内核 FIN/RST 即时通知客户端）"
-    );
+    println!("【发现】死亡传播时延：{death_latency:?}（<10s = 内核 FIN/RST 即时通知客户端）");
     let proxy_tail = {
         let lines = rig.proxy.stderr_lines();
         let start = lines.len().saturating_sub(15);
@@ -789,4 +826,334 @@ fn proxy_killed_midflight_existing_connections() {
         "proxykill 场景全绿：存量连接死亡（rc={} 即时）+ 死后新连接 ECONNREFUSED + redirect 解耦复验",
         s1.rc
     );
+}
+
+// ---- 降级模式（2026-12，decrypt_enabled=false 经 proxy_proc env 注入）----
+
+/// 场景 #15：降级模式透明 TLS **纯盲**——deny 策略经真链下发但不得执法
+/// （非 CONNECT 全放过）。
+///
+/// 拨号语义（透明改道形态）：降级盲隧道按 **SNI:443** 拨号——原目标端口经
+/// eBPF 改道后不可知（无 Host 可解密——生产 https=443 语义）。本机 443 若
+/// 有既有服务（非 LabPki 证书）→ curl 拒绝（rc≠0）；443 空置 → ECONNREFUSED。
+/// 两形态均**非 403**（deny 未执法）且**非 MITM**（MITM 则 curl 信任 LabPki
+/// 动态证书 + Deny 给 403）——断言按此设计（环境容错）。端到端隧道连通性
+/// 由场景 #16（CONNECT 形态——authority 携带端口）正面覆盖。
+#[test]
+fn decrypt_off_https_blind_tunnel() {
+    let _guard = ebpf_lock();
+    if !env_gate("decoff-tls") {
+        return;
+    }
+    let pki = LabPki::generate();
+    let cert = pki.issue_server_cert("localhost");
+    let rig = HttpsRig::spawn_decrypt_off(
+        "decoff-tls",
+        &pki,
+        UpKind::Tls(&cert),
+        ProxySection::Deny,
+        ShellKind::Https,
+    );
+
+    // 基线（未注册直连）：好证书 200。
+    let s0 = read_stage(&rig.shell, 0);
+    assert_eq!(
+        s0.code, "200",
+        "基线应直连 200（rc={} err={}）",
+        s0.rc, s0.err
+    );
+
+    // 被测段：redirect → 降级模式透明 TLS 纯盲——SNI 仅路由，不解密、
+    // 不求值、不审计。断言三面：
+    //   1. 非 403（deny 未执法——全模式下 Deny 段必 403）；
+    //   2. rc≠0（未被 MITM——MITM 则 curl 验 LabPki 动态证书成功）；
+    //   3. proxy 证据（bypass 日志 + deny 审计缺席）。
+    let s1 = rig.probe_redirected();
+    assert_ne!(
+        s1.code, "403",
+        "降级模式 deny 不得执法（透明 TLS 不求值）；rc={} err={}",
+        s1.rc, s1.err
+    );
+    assert_ne!(
+        s1.rc, "0",
+        "透明 TLS 不应被 MITM（MITM 则 curl 信任 LabPki 证书——实际纯盲隧道拨 SNI:443）；rc={} err={}",
+        s1.rc,
+        s1.err
+    );
+
+    // proxy 证据：bypass 运行日志在岗 + 零 deny 审计（纯盲不审计）。
+    let lines = rig.proxy.stderr_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("bypass tunnel (decrypt disabled)")),
+        "proxy stderr 应含纯盲隧道运行日志，实际尾部：\n{}",
+        lines
+            .iter()
+            .rev()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("\"action\":\"deny\"")),
+        "降级模式透明 TLS 不得产出 deny 审计（非 CONNECT 不求值不审计）"
+    );
+
+    // 反注册 → 直连复通。
+    let s2 = rig.probe_released();
+    assert_eq!(s2.code, "200", "反注册后应直连 200");
+    rig.teardown();
+    println!(
+        "decoff-tls 全绿：deny 不执法（code={} rc={}）+ 非 MITM + 零审计 + bypass 日志",
+        s1.code, s1.rc
+    );
+}
+
+/// 场景 #16：降级模式 **CONNECT 唯一执法点**——curl -x 显式代理形态：
+/// - deny 策略 → CONNECT host 维度求值 → **403 + deny 审计**；
+/// - allow 策略 → 200 + 隧道内非 CONNECT 纯盲（端到端 TLS 直通 + 内部
+///   零审计 + `connect tunnel blind` 日志）。
+#[test]
+fn connect_enforced_under_decrypt_off() {
+    let _guard = ebpf_lock();
+    if !env_gate("decoff-conn") {
+        return;
+    }
+    let pki = LabPki::generate();
+    let cert = pki.issue_server_cert("localhost");
+
+    // ---- deny 段：CONNECT 执法在岗（403 + deny 审计）----
+    let rig = HttpsRig::spawn_decrypt_off(
+        "decoff-conn-deny",
+        &pki,
+        UpKind::Tls(&cert),
+        ProxySection::Deny,
+        ShellKind::ConnectForm,
+    );
+    // 未注册基线：CONNECT 经 proxy 构造上必经——fail-closed 503
+    // （CONNECT 被拒时 curl 的 %{http_code}=000，响应码在错误文本——
+    // 断言面为 err 含 "response 503"）。
+    let s0 = read_stage(&rig.shell, 0);
+    assert!(
+        s0.err.contains("response 503"),
+        "未注册 CONNECT 应 fail-closed 503（rc={} err={}）",
+        s0.rc,
+        s0.err
+    );
+    // 被测段：CONNECT 唯一执法点——host 维度求值 deny → 403。
+    let s1 = rig.probe_redirected();
+    assert!(
+        s1.err.contains("response 403"),
+        "降级模式 CONNECT 必须执法（host 维度求值 deny）；rc={} err={}",
+        s1.rc,
+        s1.err
+    );
+    let deny_lines = rig.proxy.stderr_lines();
+    assert!(
+        deny_lines.iter().any(|l| l.contains("\"action\":\"deny\"")),
+        "CONNECT 执法应产出 deny 审计"
+    );
+    rig.teardown();
+
+    // ---- allow 段：CONNECT 放行 + 隧道内部非 CONNECT 纯盲 ----
+    let rig = HttpsRig::spawn_decrypt_off(
+        "decoff-conn-allow",
+        &pki,
+        UpKind::Tls(&cert),
+        ProxySection::Allow,
+        ShellKind::ConnectForm,
+    );
+    let s1 = rig.probe_redirected();
+    assert_eq!(
+        s1.code, "200",
+        "CONNECT allow 后隧道应端到端 TLS 直通；rc={} err={}",
+        s1.rc, s1.err
+    );
+    let lines = rig.proxy.stderr_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("connect tunnel blind (decrypt disabled)")),
+        "proxy stderr 应含隧道纯盲运行日志，实际尾部：\n{}",
+        lines
+            .iter()
+            .rev()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    // 审计面：CONNECT allow 审计在场（status=200）——**仅 CONNECT 层一条**
+    // （隧道内部请求零审计）；stage0 未注册段的 503 deny 审计
+    //（config_not_found）为合法 fail-closed 证据，不在本断言排除面。
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("\"method\":\"CONNECT\"") && l.contains("\"action\":\"allow\"")),
+        "CONNECT allow 应产出一条 allow 审计（200），实际尾部：\n{}",
+        lines
+            .iter()
+            .rev()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    rig.teardown();
+    println!("decoff-conn 全绿：CONNECT 执法（deny 403 + 审计）+ 放行隧道纯盲（200 + 内部零审计）");
+}
+
+/// 场景 #17（2026-12）：ask 经 **CONNECT 形态触发（全模式）**——
+/// default=ask + curl -x：CONNECT 层 ask（放行 → 200）+ 隧道内 MITM 完整
+/// 管道 → **内部 GET 再次触发 ask**（放行 → 转发上游）→ 上游 LabPki 证书
+/// 不在 proxy 系统根信任锚（既有 goodcert 语义）→ 502 + target_tls_error。
+/// 断言面：502 + **双 ask 决策日志**（method=CONNECT 与 method=GET）+
+/// CONNECT 层 ask allow 审计 + 内部 target_tls_error 审计。
+#[test]
+fn ask_on_connect_full_mode() {
+    let _guard = ebpf_lock();
+    if !env_gate("ask-conn") {
+        return;
+    }
+    let pki = LabPki::generate();
+    let cert = pki.issue_server_cert("localhost");
+    let rig = HttpsRig::spawn(
+        "ask-conn",
+        &pki,
+        UpKind::Tls(&cert),
+        ProxySection::Ask,
+        ShellKind::ConnectForm,
+    );
+
+    // 未注册基线：CONNECT 经 proxy 构造上必经——fail-closed 503。
+    let s0 = read_stage(&rig.shell, 0);
+    assert!(
+        s0.err.contains("response 503"),
+        "未注册 CONNECT 应 fail-closed 503（rc={} err={}）",
+        s0.rc,
+        s0.err
+    );
+
+    // 被测段：CONNECT ask 放行 → 隧道 MITM → 内部 GET ask 放行 → 转发上游
+    // → 上游证书不被系统根信任 → 502。
+    let s1 = rig.probe_redirected();
+    assert_eq!(
+        s1.code, "502",
+        "CONNECT 放行后内部请求经 MITM 管道转发上游——LabPki 证书不在系统根（goodcert 同语义）；rc={} err={}",
+        s1.rc,
+        s1.err
+    );
+
+    // 决策日志：双 ask 触发（CONNECT 层 + MITM 内部 GET）。
+    let lines = rig.proxy.stderr_lines();
+    let ask_connect = lines
+        .iter()
+        .any(|l| l.contains("ask decision:") && l.contains("method=CONNECT"));
+    let ask_get = lines
+        .iter()
+        .any(|l| l.contains("ask decision:") && l.contains("method=GET"));
+    assert!(
+        ask_connect && ask_get,
+        "应双 ask 决策（CONNECT 层 + 内部 GET），实际尾部：\n{}",
+        lines
+            .iter()
+            .rev()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // 审计：CONNECT 层 ask allow（200）+ 内部转发失败 target_tls_error。
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("\"method\":\"CONNECT\"") && l.contains("\"reason\":\"ask\"")),
+        "CONNECT 层应产出 ask allow 审计"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("target_tls_error")),
+        "内部转发失败应产出 target_tls_error 审计"
+    );
+
+    rig.teardown();
+    println!("ask-conn 全绿：CONNECT 层 ask + 内部 GET ask（双触发）+ 502 + 双审计");
+}
+
+/// 场景 #18（2026-12）：**降级 × ask 交叉**——decrypt off + default=ask +
+/// CONNECT 形态：ask 触发于降级模式唯一执法点（host 维度求值未命中）→
+/// 放行 → 200 + 隧道纯盲端到端 TLS + CONNECT 层 ask allow 审计 +
+/// 决策日志 method=CONNECT。
+#[test]
+fn decrypt_off_ask_connect() {
+    let _guard = ebpf_lock();
+    if !env_gate("decoff-ask") {
+        return;
+    }
+    let pki = LabPki::generate();
+    let cert = pki.issue_server_cert("localhost");
+    let rig = HttpsRig::spawn_decrypt_off(
+        "decoff-ask",
+        &pki,
+        UpKind::Tls(&cert),
+        ProxySection::Ask,
+        ShellKind::ConnectForm,
+    );
+
+    // 未注册基线：CONNECT fail-closed 503。
+    let s0 = read_stage(&rig.shell, 0);
+    assert!(
+        s0.err.contains("response 503"),
+        "未注册 CONNECT 应 fail-closed 503（rc={} err={}）",
+        s0.rc,
+        s0.err
+    );
+
+    // 被测段：CONNECT → host 维度求值未命中 → default ask → handler 放行
+    // → 200 → 隧道纯盲（端到端 TLS——curl 验真上游 LabPki 证书）。
+    let s1 = rig.probe_redirected();
+    assert_eq!(
+        s1.code, "200",
+        "降级模式唯一执法点上的 ask 放行后应端到端直通 200；rc={} err={}",
+        s1.rc,
+        s1.err
+    );
+
+    // 决策日志：ask 触发于 CONNECT（唯一执法点）。
+    let lines = rig.proxy.stderr_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("ask decision:") && l.contains("method=CONNECT")),
+        "ask 决策日志应在 CONNECT 层触发，实际尾部：\n{}",
+        lines
+            .iter()
+            .rev()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // 审计：CONNECT 层 ask allow（200）——隧道内部零审计（纯盲）。
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("\"method\":\"CONNECT\"")
+                && l.contains("\"reason\":\"ask\"")
+                && l.contains("\"action\":\"allow\"")),
+        "CONNECT 层应产出 ask allow 审计（200）"
+    );
+    // 隧道内部纯盲：无内部请求审计（无 method=GET 条目）。
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("\"method\":\"GET\"") && l.contains("[AUDIT]")),
+        "隧道内部请求不得产出审计（纯盲）"
+    );
+
+    rig.teardown();
+    println!("decoff-ask 全绿：降级×ask 交叉（CONNECT 唯一执法点 ask 放行 + 200 + 纯盲零内部审计）");
 }

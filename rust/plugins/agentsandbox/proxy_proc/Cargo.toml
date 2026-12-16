@@ -20,3 +20,5 @@ agentsandbox-log = { workspace = true }
 agentsandbox-proxy = { workspace = true }
 agentsandbox-security = { workspace = true }
 libc = { workspace = true }
+# ask 决议 handler 实现（ActionAskHandler trait——2026-12）。
+async-trait = "0.1"

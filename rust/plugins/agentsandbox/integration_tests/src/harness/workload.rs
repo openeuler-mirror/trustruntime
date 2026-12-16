@@ -98,6 +98,38 @@ curl -sS --max-time 6 -o "$D/body2" -w '%{http_code}' -H "Host: localhost:1" "ht
 touch "$D/done"
 "#;
 
+/// HTTP 状态码变体（2026-12）：http 目标 + `-w '%{http_code}'`——
+/// 被管段断言面为响应码（deny 403 / 放行 200），非仅 errno。
+/// 超时预算：直连段 6s、被管段 40s（覆盖 proxy 30s connection_timeout）。
+const SHELL_HTTP_CODE: &str = r#"
+set -u
+D="$1"; PORT="$2"
+touch "$D/alive"
+curl -sS --max-time 6 -o "$D/body0" -w '%{http_code}' "http://127.0.0.1:$PORT/" >"$D/code0" 2>"$D/err0"; echo $? >"$D/rc0"
+for i in $(seq 1600); do [ -e "$D/registered" ] && break; sleep 0.05; done
+curl -sS --max-time 40 -o "$D/body1" -w '%{http_code}' "http://127.0.0.1:$PORT/" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
+for i in $(seq 1600); do [ -e "$D/released" ] && break; sleep 0.05; done
+curl -sS --max-time 6 -o "$D/body2" -w '%{http_code}' "http://127.0.0.1:$PORT/" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
+touch "$D/done"
+"#;
+
+/// 显式 CONNECT 变体（2026-12）：`curl -x` 直连 proxy 端口（不经 eBPF
+/// 改道——身份仍由 sockops 流表解析），隧道内端到端 TLS 验上游真证书。
+/// 三段全经 proxy（无"直连基线"——构造上连接必经 proxy：未注册段
+/// = fail-closed 503 config_not_found）。
+/// 参数：$1=dir $2=目标端口 $3=CA $4=proxy 端口。
+const SHELL_CONNECT: &str = r#"
+set -u
+D="$1"; PORT="$2"; CA="$3"; PROXY="$4"
+touch "$D/alive"
+curl -sS --max-time 10 -o "$D/body0" -w '%{http_code}' -x "http://127.0.0.1:$PROXY" "https://localhost:$PORT/" --cacert "$CA" >"$D/code0" 2>"$D/err0"; echo $? >"$D/rc0"
+for i in $(seq 1600); do [ -e "$D/registered" ] && break; sleep 0.05; done
+curl -sS --max-time 40 -o "$D/body1" -w '%{http_code}' -x "http://127.0.0.1:$PROXY" "https://localhost:$PORT/" --cacert "$CA" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
+for i in $(seq 1600); do [ -e "$D/released" ] && break; sleep 0.05; done
+curl -sS --max-time 10 -o "$D/body2" -w '%{http_code}' -x "http://127.0.0.1:$PROXY" "https://localhost:$PORT/" --cacert "$CA" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
+touch "$D/done"
+"#;
+
 impl ScopeShell {
     /// 在专用 scope 中启动壳进程并等待 alive 信号（HTTP 直连变体）。
     pub fn spawn(tag: &str, port: u16) -> io::Result<Self> {
@@ -124,6 +156,31 @@ impl ScopeShell {
             tag,
             SHELL_HOSTHDR,
             &[port.to_string(), ca_pem.to_string_lossy().into_owned()],
+        )
+    }
+
+    /// HTTP 状态码变体（2026-12）：http 目标 + 收 `%{http_code}`
+    /// （被管段断言面为 403/200——deny 放行语义）。
+    pub fn spawn_http_code(tag: &str, port: u16) -> io::Result<Self> {
+        Self::spawn_with(tag, SHELL_HTTP_CODE, &[port.to_string()])
+    }
+
+    /// 显式 CONNECT 变体（2026-12）：curl -x 直连 proxy（eBPF 流表仍可
+    /// 解析 scope 身份）；三段全经 proxy（未注册段 = fail-closed 503）。
+    pub fn spawn_connect_form(
+        tag: &str,
+        target_port: u16,
+        ca_pem: &Path,
+        proxy_port: u16,
+    ) -> io::Result<Self> {
+        Self::spawn_with(
+            tag,
+            SHELL_CONNECT,
+            &[
+                target_port.to_string(),
+                ca_pem.to_string_lossy().into_owned(),
+                proxy_port.to_string(),
+            ],
         )
     }
 

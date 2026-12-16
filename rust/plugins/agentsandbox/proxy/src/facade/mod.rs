@@ -13,10 +13,14 @@
 //! 公共 API 门面（容器端点模型，2026-09-01 API 重设计：单容器实现 +
 //! 多容器扩展预留）。
 //!
-//! 4 个配置 API + 1 个初始化 API：
+//! 6 个配置 API + 1 个初始化 API：
 //! - [`set_container_config`] / [`remove_container_policy`]：按 policy_key
 //!   键控的过滤配置（同 key 覆盖 / 按 key 删除）；
 //! - [`set_container_ca`]：按 policy_key 键控的 MITM CA（双 PEM 结构体）；
+//! - [`set_system_config`]（2026-12）：进程级全局开关（decrypt 合并
+//!   语义 / ask 超时——热更新即时生效）；
+//! - [`register_ask_handler`]（2026-12）：ask 异步询问回调
+//!   （`default_policy=ask` 决议通道）；
 //! - [`proxy_init`]：一次性初始化——绑定 forwarding 端点（接入完整服务
 //!   管道；连接身份经 [`register_identity_resolver`] 回调连接级运行时解析）；
 //! - [`register_identity_resolver`] / [`register_log_sink`]：进程级回调注册。
@@ -31,9 +35,10 @@ use std::sync::{Arc, RwLock};
 
 use agentsandbox_inference::ApiKeyError;
 
+use crate::ask::ActionAskHandler;
 use crate::error::{BindError, CaError, ConfigError};
 use crate::logging::LogSink;
-use crate::model::{CaCert, FilterConfig, ProxyConfig};
+use crate::model::{CaCert, FilterConfig, ProxyConfig, SystemConfig};
 use crate::registry::{Registry, Resolver};
 
 /// 内部运行态抽象（委托分发面；生产=Registry 委托实现，
@@ -51,6 +56,10 @@ pub trait RuntimeRegistry: Send + Sync {
     fn register_identity_resolver(&self, resolver: Resolver);
     /// 注册日志回调。
     fn register_log_sink(&self, sink: LogSink);
+    /// 设置系统级配置（2026-12，进程级全局开关）。
+    fn set_system_config(&self, config: SystemConfig);
+    /// 注册 ask 异步询问回调（2026-12）。
+    fn register_ask_handler(&self, handler: Arc<dyn ActionAskHandler>);
 }
 
 /// 全局运行态（惰性初始化；测试注入缝见 `testing` 模块——feature 门禁）。
@@ -117,6 +126,14 @@ impl RuntimeRegistry for RegistryRuntime {
         // 审计/运行日志全部经回调交付）。
         crate::logging::install_callback(sink);
     }
+
+    fn set_system_config(&self, config: SystemConfig) {
+        self.registry.set_system_config(config);
+    }
+
+    fn register_ask_handler(&self, handler: Arc<dyn ActionAskHandler>) {
+        self.registry.register_ask_handler(handler);
+    }
 }
 
 /// 生产运行态装配（共享组件单例——状态连续性）。
@@ -174,6 +191,43 @@ pub fn register_identity_resolver(resolver: Resolver) {
 /// 返回 Err 时转发管道 fail-closed 关闭连接（无未审计流量通过）。
 pub fn register_log_sink(handler: LogSink) {
     runtime().register_log_sink(handler);
+}
+
+/// 设置系统级配置（2026-12，进程级全局开关——整体覆盖，热更新即时
+/// 生效：服务管道按请求/按连接实时读取）。
+///
+/// - `feature_config.decrypt_enabled`（默认 `true`，**唯一合并开关**）：
+///   - `true`：全量行为——MITM 解密 + 全维规则求值 + 推理路由分流 +
+///     全部消息处理与审计（现状）；
+///   - `false`：降级模式——**不解密**（全链无 MITM，不消费容器 CA），
+///     求值**仅 host 维度**（规则集 host 命中取归一化后首条规则动作），
+///     http/https **仅处理 CONNECT 消息**（唯一执法点：CONNECT 层
+///     host 求值 + 审计 + ask）；其余流量全部放过——明文非 CONNECT
+///     请求解析转发（不求值不审计）、透明 TLS 与 CONNECT 隧道内部
+///     非 CONNECT 流量纯盲（SNI 仅用于建连路由）；
+/// - `ask_timeout_ms`（默认 300_000；0 = 不超时）：ask 决议等待上限
+///   （超时 fail-closed deny）。
+///
+/// 未调用本函数时为默认值 = 历史行为（零差异）。
+pub fn set_system_config(config: SystemConfig) {
+    runtime().set_system_config(config);
+}
+
+/// 注册 ask 异步询问回调（2026-12，`default_policy=ask` 决议通道）：
+/// 重复注册覆盖。
+///
+/// 当求值落到 `default_policy=ask`（全部规则集未命中）时，proxy 不
+/// 立即决策，转而调用本回调异步询问——集成方可在 handler 内部发起
+/// 异步操作（查询外部服务、人工审批等），确认后返回最终动作。等待
+/// 期间 proxy 保持 TCP 连接不关闭（流量保活），受
+/// `SystemConfig.ask_timeout_ms` 约束。
+///
+/// 未注册（或 handler 任务失败）时 ask 决策 fail-closed deny
+/// （`ask_handler_missing`）；等待超时 fail-closed deny（`ask_timeout`）。
+/// handler 返回的 `reason` 自由文本仅进运行日志（info），审计条目
+/// reason 统一为 `ask`。
+pub fn register_ask_handler(handler: Arc<dyn ActionAskHandler>) {
+    runtime().register_ask_handler(handler);
 }
 
 /// 设置/删除推理服务的 API key（2026-09-17，AR-005 配套管理面）。
@@ -669,6 +723,8 @@ pub mod testing {
                 // 可测——契约测试断言 fail-closed 传播依赖此行为）。
                 crate::logging::install_callback(sink);
             }
+            fn set_system_config(&self, _: SystemConfig) {}
+            fn register_ask_handler(&self, _: Arc<dyn ActionAskHandler>) {}
         }
         install(Arc::new(Noop))
     }
