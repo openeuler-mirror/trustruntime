@@ -285,19 +285,14 @@ fn tc9_lazy_initialization() {
     );
 }
 
-// proxy_init 契约：参数校验（policy_key 空 / 端口 0 → InvalidEndpoint）。
-// （真实绑定路径归 e2e——本测试仅校验前置校验，避免端口资源依赖。）
+// proxy_init 契约：参数校验（推理路由条目 host/url 空 → InvalidEndpoint；
+// 端口校验随绑定职能移交 bind_listener——见 bind_listener 契约测试）。
+//（真实绑定路径归 e2e——本测试仅校验前置校验，避免端口资源依赖。）
 #[tokio::test]
-async fn proxy_init_validates_endpoints() {
-    use agentsandbox_proxy::model::{ContainerEndpoint, ProxyConfig};
-    use std::net::IpAddr;
+async fn proxy_init_validates_inference_routes() {
+    use agentsandbox_proxy::model::ProxyConfig;
 
-    let mk = |port: u16| ContainerEndpoint {
-        ip: "127.0.0.1".parse::<IpAddr>().unwrap(),
-        port,
-    };
-    let cfg = |f: &ContainerEndpoint, routes: Vec<InferenceRoute>| ProxyConfig {
-        forwarding: f.clone(),
+    let cfg = |routes: Vec<InferenceRoute>| ProxyConfig {
         inference_routes: routes,
         // 校验失败用例不触达推理初始化（校验先于 init——None 亦可）。
         router_config_dir: None,
@@ -307,19 +302,14 @@ async fn proxy_init_validates_endpoints() {
         url: url.to_string(),
     };
 
-    // forwarding 端口 0。
-    assert!(matches!(
-        agentsandbox_proxy::proxy_init(&cfg(&mk(0), vec![])),
-        Err(agentsandbox_proxy::ProxyInitError::InvalidEndpoint)
-    ));
     // 推理路由条目 host 空。
     assert!(matches!(
-        agentsandbox_proxy::proxy_init(&cfg(&mk(19443), vec![route("", "/v1/chat")])),
+        agentsandbox_proxy::proxy_init(&cfg(vec![route("", "/v1/chat")])),
         Err(agentsandbox_proxy::ProxyInitError::InvalidEndpoint)
     ));
     // 推理路由条目 url 空。
     assert!(matches!(
-        agentsandbox_proxy::proxy_init(&cfg(&mk(19443), vec![route("api.example.com", "")])),
+        agentsandbox_proxy::proxy_init(&cfg(vec![route("api.example.com", "")])),
         Err(agentsandbox_proxy::ProxyInitError::InvalidEndpoint)
     ));
 }

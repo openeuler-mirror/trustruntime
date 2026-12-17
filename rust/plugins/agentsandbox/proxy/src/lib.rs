@@ -38,16 +38,16 @@ pub mod sni_peek;
 
 pub use error::{BindError, CaError, ConfigError};
 pub use model::{
-    Action, AuditEntryType, AuditLogEntry, BinaryRule, CaCert, ContainerEndpoint, Decision,
-    FeatureConfig, FilterConfig, HostRule, HostType, InferenceRoute, Policy, Protocol, ProxyConfig,
+    Action, AuditEntryType, AuditLogEntry, BinaryRule, CaCert, Decision, FeatureConfig,
+    FilterConfig, HostRule, HostType, InferenceRoute, ListenSpec, Policy, Protocol, ProxyConfig,
     Reason, ResolverOutput, RuleAction, RuleSet, SystemConfig, TargetRule, SCENARIO_LIB,
 };
 pub use cert::{parse_ca, CertCache, CertIssuer, CertService, ParsedCa};
 pub use registry::{Registry, Resolver};
 pub use facade::{
-    proxy_init, register_ask_handler, register_identity_resolver, register_log_sink,
-    remove_container_policy, set_api_key, set_container_ca, set_container_config,
-    set_system_config,
+    bind_listener, proxy_init, register_ask_handler, register_identity_resolver,
+    register_log_sink, remove_container_policy, set_api_key, set_container_ca,
+    set_container_config, set_system_config,
 };
 pub use facade::ProxyInitError;
 // API key 管理契约类型（inference crate 契约面经 proxy 根部重导出——

@@ -13,7 +13,7 @@
 //! 公共 API 门面（容器端点模型，2026-09-01 API 重设计：单容器实现 +
 //! 多容器扩展预留）。
 //!
-//! 6 个配置 API + 1 个初始化 API：
+//! 6 个配置 API + 1 个初始化 API + 1 个绑定 API：
 //! - [`set_container_config`] / [`remove_container_policy`]：按 policy_key
 //!   键控的过滤配置（同 key 覆盖 / 按 key 删除）；
 //! - [`set_container_ca`]：按 policy_key 键控的 MITM CA（双 PEM 结构体）；
@@ -21,8 +21,13 @@
 //!   语义 / ask 超时——热更新即时生效）；
 //! - [`register_ask_handler`]（2026-12）：ask 异步询问回调
 //!   （`default_policy=ask` 决议通道）；
-//! - [`proxy_init`]：一次性初始化——绑定 forwarding 端点（接入完整服务
-//!   管道；连接身份经 [`register_identity_resolver`] 回调连接级运行时解析）；
+//! - [`proxy_init`]：一次性装配初始化（推理库初始化 / 上游代理 env
+//!   解析 / serve 上下文构建存储——2026-12 起不再绑定监听端口）；
+//! - [`bind_listener`]：监听端口绑定（[`ListenSpec`] Fixed/Range 二选一；
+//!   绑定即自动启动完整服务管道——MITM/过滤/审计/转发；重复调用覆盖
+//!   旧绑定。返回实际绑定地址列表，调用方据此构建 port→policy_key
+//!   映射（连接级身份经 [`register_identity_resolver`] 回调按 target
+//!   端口区分）；
 //! - [`register_identity_resolver`] / [`register_log_sink`]：进程级回调注册。
 //!
 //! 配置与 CA 均可独立调用（每请求实时查表）；未 set 配置或 CA 的容器
@@ -38,7 +43,7 @@ use agentsandbox_inference::ApiKeyError;
 use crate::ask::ActionAskHandler;
 use crate::error::{BindError, CaError, ConfigError};
 use crate::logging::LogSink;
-use crate::model::{CaCert, FilterConfig, ProxyConfig, SystemConfig};
+use crate::model::{CaCert, FilterConfig, ListenSpec, ProxyConfig, SystemConfig};
 use crate::registry::{Registry, Resolver};
 
 /// 内部运行态抽象（委托分发面；生产=Registry 委托实现，
@@ -280,10 +285,7 @@ pub enum ProxyInitError {
     /// proxy_init 已初始化（单容器模型下仅可调用一次）。
     #[error("already initialized")]
     AlreadyInitialized,
-    /// forwarding 端点绑定失败（占用等）。
-    #[error("forwarding bind: {0}")]
-    ForwardingBind(BindError),
-    /// 配置非法（policy_key 空 / 端口 0 / 路由条目 host 或 url 空）。
+    /// 配置非法（路由条目 host 或 url 空）。
     #[error("invalid endpoint")]
     InvalidEndpoint,
     /// 上游代理 env 非法（`http_proxy`/`https_proxy` 非
@@ -300,11 +302,22 @@ pub enum ProxyInitError {
 /// 全局初始化标记（proxy_init 一次性）。
 static INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// proxy 初始化（一次性调用）。
+/// serve 上下文全局存储（proxy_init 装配写入；bind_listener 读取派生
+/// serve 任务——**绑定时刻取定**：bind_listener 先于 proxy_init 时惰性
+/// 装配默认上下文，proxy_init 后续写入覆盖默认值，已派生的 serve 任务
+/// 按各自绑定时刻的上下文运行、不追溯切换）。
+static SERVE_CTX: RwLock<Option<Arc<crate::server::ServeContext>>> = RwLock::new(None);
+
+/// 监听绑定集条目：监听地址 → serve 任务句柄。
+type BindingEntry = (std::net::SocketAddr, tokio::task::JoinHandle<()>);
+
+/// 当前监听绑定集（bind_listener 进程内持有器；重复调用覆盖旧绑定——
+/// abort 旧任务即关闭旧 listener、停止 accept，存量连接自然排空）。
+static BINDING: RwLock<Option<Vec<BindingEntry>>> = RwLock::new(None);
+
+/// proxy 装配初始化（一次性调用；2026-12 职责拆分——**不再绑定监听
+/// 端口**，端口绑定由 [`bind_listener`] 独立承担）。
 ///
-/// - **forwarding 端点**：绑定并自动启动完整服务（MITM/过滤/审计/转发）；
-///   连接身份经 [`register_identity_resolver`] 回调**连接级运行时解析**
-///   （source/target/protocol → policy_key + binary_path）；
 /// - **inference_routes**：推理路由列表（host+url 精确匹配；命中即旁通
 ///   过滤引擎，交推理路由外部库裁决——AR-005；空列表 = 无分流）；
 /// - **router_config_dir**：推理路由真实库初始化（AR-005）——
@@ -327,11 +340,13 @@ static INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 ///   完整匹配）——**显式模式获得与透明 eBPF 模式同等的过滤能力**。
 ///   非 TLS 隧道内容 → 盲隧道回退（不过滤）。
 ///
-/// 前置校验：端口非 0，路由条目 host/url 非空；推理库初始化失败返回
+/// 前置校验：路由条目 host/url 非空；推理库初始化失败返回
 /// `ProxyInitError::InferenceInit`（guard 未消耗——修正后可重调）；重复
 /// 调用返回 `ProxyInitError::AlreadyInitialized`。
+///
+/// 装配成功后集成方调用 [`bind_listener`] 绑定监听端口（返回实际
+/// 绑定地址列表——调用方据此构建 port→policy_key 映射）。
 pub fn proxy_init(config: &ProxyConfig) -> Result<(), ProxyInitError> {
-    validate_endpoint(&config.forwarding)?;
     validate_inference_routes(&config.inference_routes)?;
     init_inference_router(config)?;
     // 上游代理 env 解析（guard 之前——修正 env 后可重调；非法值拒启）。
@@ -341,57 +356,271 @@ pub fn proxy_init(config: &ProxyConfig) -> Result<(), ProxyInitError> {
         return Err(ProxyInitError::AlreadyInitialized);
     }
 
-    // forwarding 端点：绑定 + spawn serve。三阶段（bind / nonblocking /
-    // tokio 注册）独立失败日志辅助定位（端口可打印——日志安全豁免；
-    // io 错误消息不含路径）。注意：from_std 隐式要求当前线程处于
-    // tokio runtime 上下文（含 IO driver）——缺失时 panic 而非返回 Err。
-    let forward_addr = std::net::SocketAddr::new(config.forwarding.ip, config.forwarding.port);
-    let forward_listener = match std::net::TcpListener::bind(forward_addr) {
-        Ok(l) => l,
-        Err(e) => {
-            crate::log_error!(
-                "facade",
-                "forwarding bind failed on port {}: kind={:?} msg={e}",
-                config.forwarding.port,
-                e.kind()
-            );
-            return Err(map_forward_bind(e));
-        }
-    };
-    // TcpListener 默认阻塞——转 tokio 需 nonblocking（serve 在 async 上下文）。
-    if let Err(e) = forward_listener.set_nonblocking(true) {
-        crate::log_error!(
-            "facade",
-            "forwarding listener set_nonblocking failed: kind={:?} msg={e}",
-            e.kind()
-        );
-        return Err(ProxyInitError::InvalidEndpoint);
-    }
-    let forward_listener = match tokio::net::TcpListener::from_std(forward_listener) {
-        Ok(l) => l,
-        Err(e) => {
-            crate::log_error!(
-                "facade",
-                "forwarding listener tokio registration failed: kind={:?} msg={e}",
-                e.kind()
-            );
-            return Err(map_forward_bind(e));
-        }
-    };
-
-    // 装配 ServeContext（共享生产组件单例——proxy_init 前注入的
-    // set_container_* 状态连续生效）并启动 serve 任务。
-    spawn_serve(forward_listener, config, upstream_http, upstream_https);
+    // 装配并存储 serve 上下文（bind_listener 取用——绑定时刻取定；
+    // 此处写入覆盖 bind_listener 先行装配的默认上下文，已派生的 serve
+    // 任务不受影响）。
+    let ctx = build_serve_ctx(config, upstream_http, upstream_https);
+    *crate::lock_util::recovered(SERVE_CTX.write(), "serve ctx") = Some(ctx);
+    crate::log_info!("facade", "proxy initialized (serve context assembled)");
     Ok(())
 }
 
-/// spawn serve 任务（共享生产组件单例装配）。
-fn spawn_serve(
-    forward_listener: tokio::net::TcpListener,
+/// 监听端口绑定（2026-12 职责拆分：自 proxy_init 抽取的绑定逻辑独立
+/// 成公开 API）。
+///
+/// 按规格绑定监听端口并**自动启动完整服务管道**（每监听端口一个
+/// serve 任务，共享同一 serve 上下文——MITM/过滤/审计/转发）；返回
+/// 实际绑定的地址列表（**按端口号升序**），调用方据此构建
+/// port→policy_key 映射（连接身份经 [`register_identity_resolver`]
+/// 回调的 target 入参按端口区分）。
+///
+/// 两种绑定模式（[`ListenSpec`] 二选一，不混合）：
+/// - **Fixed**：固定地址列表逐个 bind，任一失败回滚本次已 bind 端口
+///   （被占用 → [`BindError::AddrInUse`]；其他 io 错误 →
+///   [`BindError::InvalidAddr`]）；
+/// - **Range**：自 `port_start` 升序逐个尝试（**跳过被占用端口**），
+///   bind 满 `max_bind` 个为止；范围内可用端口不足 → 回滚 +
+///   [`BindError::InsufficientPorts`]；非占用类 io 错误 → 回滚 +
+///   [`BindError::InvalidAddr`]。
+///
+/// **覆盖语义**：重复调用覆盖旧绑定——返回集替换旧监听集：与新 spec
+/// 重叠的本 proxy 端口**复用**（不重建——无 accept 间隙，也不依赖任务
+/// 终结时序）；其余旧端口待新集全部就绪后整体关闭（abort serve 任务
+/// → listener fd 关闭、停止 accept，存量连接自然排空）；其他程序占用
+/// 的端口不接管。失败时本次新 bind 端口全部回滚，旧绑定集**原样
+/// 保留**（服务连续）。
+///
+/// **上下文捕获**：serve 上下文在**绑定时刻**取定——proxy_init 已调用
+/// 则用其装配的上下文（含推理路由/上游代理）；未调用则惰性装配默认
+/// 上下文（生产组件单例 + 系统根连接器，**不读上游代理 env**——
+/// 上游 env 非法值无法经 [`BindError`] 表达，需要上游代理能力须先
+/// 调用 proxy_init，其 env 校验 fail-closed 拒启）。
+///
+/// **运行时要求**：与历史 proxy_init 绑定路径一致——须在 tokio
+/// runtime 上下文（含 IO driver）内调用（`from_std`/`tokio::spawn`
+/// 隐式要求；缺失时 panic 而非返回 Err）。
+///
+/// **并发上限**：连接级 16 许可为**进程级全局**——全部监听端口的
+/// serve 任务共享同组许可（`crate::server::ServeContext::permits`）。
+pub fn bind_listener(spec: ListenSpec) -> Result<Vec<std::net::SocketAddr>, BindError> {
+    validate_listen_spec(&spec)?;
+
+    // 绑定集写锁全程持有（绑定为低频启动操作——串行化防并发重绑交错）。
+    let mut binding = crate::lock_util::recovered(BINDING.write(), "binding");
+
+    // 目标绑定数：Fixed = 列表长度；Range = max_bind。
+    let target = match &spec {
+        ListenSpec::Fixed(addrs) => addrs.len(),
+        ListenSpec::Range { max_bind, .. } => *max_bind,
+    };
+
+    // 候选流：Fixed = 列表原序；Range = 升序端口扫描。
+    let candidates: Box<dyn Iterator<Item = std::net::SocketAddr>> = match &spec {
+        ListenSpec::Fixed(addrs) => Box::new(addrs.iter().copied()),
+        ListenSpec::Range {
+            ip,
+            port_start,
+            port_end,
+            ..
+        } => Box::new(
+            (*port_start..=*port_end).map(|p| std::net::SocketAddr::new(*ip, p)),
+        ),
+    };
+
+    // 阶段 1：逐个 bind（std 阻塞 bind——本地 syscall 瞬时完成）。
+    // `reused`：与新 spec 重叠的本 proxy 旧端口条目（复用——从旧集
+    // 暂离，成功则归入新集，失败则归还旧集）；`bound`：本次新 bind 的
+    // std listener（任一失败即 return——`bound` drop 即回滚关闭，而
+    // `reused` 须经 [`restore_reused`] 归还持有器）。
+    let mut reused: Vec<BindingEntry> = Vec::new();
+    let mut bound: Vec<std::net::TcpListener> = Vec::with_capacity(target);
+    for addr in candidates {
+        if reused.len() + bound.len() >= target {
+            break;
+        }
+        // 本 proxy 已绑定的候选端口：复用纳入新绑定集（不重建——无
+        // accept 间隙；其余旧端口待新集就绪后整体关闭）。
+        if let Some(entries) = binding.as_mut() {
+            if let Some(pos) = entries.iter().position(|(a, _)| *a == addr) {
+                reused.push(entries.remove(pos));
+                continue;
+            }
+        }
+        match std::net::TcpListener::bind(addr) {
+            Ok(l) => bound.push(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => match &spec {
+                ListenSpec::Fixed(_) => {
+                    // 端口可打印（日志安全豁免）；io 错误消息不含路径。
+                    crate::log_error!(
+                        "facade",
+                        "bind failed on port {}: addr in use",
+                        addr.port()
+                    );
+                    restore_reused(&mut binding, &mut reused);
+                    return Err(BindError::AddrInUse);
+                }
+                ListenSpec::Range { .. } => continue, // 跳过被占用端口。
+            },
+            Err(e) => {
+                crate::log_error!(
+                    "facade",
+                    "bind failed on port {}: kind={:?} msg={e}",
+                    addr.port(),
+                    e.kind()
+                );
+                restore_reused(&mut binding, &mut reused);
+                return Err(BindError::InvalidAddr);
+            }
+        }
+    }
+    // 扫描耗尽仍不足目标数（Range——Fixed 首错即返，不达此处）。
+    if reused.len() + bound.len() < target {
+        crate::log_error!(
+            "facade",
+            "range exhausted: {}/{} ports bound",
+            reused.len() + bound.len(),
+            target
+        );
+        restore_reused(&mut binding, &mut reused);
+        return Err(BindError::InsufficientPorts);
+    }
+
+    // 阶段 2：nonblocking + tokio 注册（失败 → `listeners`/剩余 std
+    // listener drop 即回滚）。from_std 要求 tokio runtime 上下文——
+    // 见函数 doc。
+    let mut listeners: Vec<tokio::net::TcpListener> = Vec::with_capacity(bound.len());
+    for listener in bound {
+        if let Err(e) = listener.set_nonblocking(true) {
+            crate::log_error!(
+                "facade",
+                "listener set_nonblocking failed: kind={:?} msg={e}",
+                e.kind()
+            );
+            restore_reused(&mut binding, &mut reused);
+            return Err(BindError::InvalidAddr);
+        }
+        match tokio::net::TcpListener::from_std(listener) {
+            Ok(t) => listeners.push(t),
+            Err(e) => {
+                crate::log_error!(
+                    "facade",
+                    "listener tokio registration failed: kind={:?} msg={e}",
+                    e.kind()
+                );
+                restore_reused(&mut binding, &mut reused);
+                return Err(BindError::InvalidAddr);
+            }
+        }
+    }
+
+    // 阶段 3：派生 serve 任务（共享绑定时刻的上下文；进程级 16 许可）。
+    // 复用条目的 serve 任务全程持续运行——不中断、不重建，最终归位
+    // 新集；fresh 条目失败时仅 abort 已派生的 fresh 任务（复用条目
+    // 归还持有器——旧绑定原样保留语义）。
+    let ctx = serve_ctx();
+    let mut addrs = Vec::with_capacity(reused.len() + listeners.len());
+    let mut fresh_entries: Vec<BindingEntry> =
+        Vec::with_capacity(listeners.len());
+    for (addr, _) in &reused {
+        addrs.push(*addr);
+    }
+    for listener in listeners {
+        let addr = match listener.local_addr() {
+            Ok(a) => a,
+            Err(e) => {
+                crate::log_error!(
+                    "facade",
+                    "listener local_addr failed: kind={:?} msg={e}",
+                    e.kind()
+                );
+                // 回滚：已派生 fresh serve 任务 abort + 剩余 listener
+                // drop（随 listeners 移动消耗）；复用条目归还持有器。
+                for (_, handle) in fresh_entries.drain(..) {
+                    handle.abort();
+                }
+                restore_reused(&mut binding, &mut reused);
+                return Err(BindError::InvalidAddr);
+            }
+        };
+        let serve_ctx = ctx.clone();
+        let handle = tokio::spawn(async move {
+            crate::server::serve(listener, serve_ctx).await;
+        });
+        fresh_entries.push((addr, handle));
+        addrs.push(addr);
+    }
+
+    // 阶段 4：换入新绑定集——其余旧条目整体关闭（新集已全部就绪，
+    // 无零监听窗口；存量旧连接自然排空）。
+    if let Some(old) = binding.take() {
+        for (_, handle) in old {
+            handle.abort();
+        }
+    }
+    let mut entries = reused;
+    entries.extend(fresh_entries);
+    *binding = Some(entries);
+
+    // 端口升序（同端口按 IP 稳定排序）。
+    addrs.sort_by_key(|a| (a.port(), a.ip()));
+    crate::log_info!("facade", "listening on {} port(s)", addrs.len());
+    Ok(addrs)
+}
+
+/// 失败路径归还复用条目（旧绑定集原样保留——服务连续；复用端口的
+/// serve 任务全程未中断）。
+fn restore_reused(
+    binding: &mut Option<Vec<BindingEntry>>,
+    reused: &mut Vec<BindingEntry>,
+) {
+    if let Some(entries) = binding.as_mut() {
+        entries.append(reused);
+    }
+}
+
+/// [`ListenSpec`] 结构校验（fail-fast——任何 bind 之前拒绝，统一映射
+/// [`BindError::InvalidAddr`]）。
+fn validate_listen_spec(spec: &ListenSpec) -> Result<(), BindError> {
+    match spec {
+        ListenSpec::Fixed(addrs) => {
+            if addrs.is_empty() {
+                return Err(BindError::InvalidAddr);
+            }
+            // 端口 0 = 内核随机分配，对监听规格无意义——拒绝。
+            if addrs.iter().any(|a| a.port() == 0) {
+                return Err(BindError::InvalidAddr);
+            }
+            // 重复地址拒绝（否则自我 EADDRINUSE 误报外部占用）。
+            let mut seen = std::collections::HashSet::new();
+            if addrs.iter().any(|a| !seen.insert(*a)) {
+                return Err(BindError::InvalidAddr);
+            }
+        }
+        ListenSpec::Range {
+            port_start,
+            port_end,
+            max_bind,
+            ..
+        } => {
+            if *port_start == 0 || *port_start > *port_end {
+                return Err(BindError::InvalidAddr);
+            }
+            let range_len = (*port_end - *port_start + 1) as usize;
+            if *max_bind == 0 || *max_bind > range_len {
+                return Err(BindError::InvalidAddr);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 装配 serve 上下文（proxy_init 装配路径——共享生产组件单例，
+/// proxy_init 前注入的 set_container_* 状态连续生效）。
+fn build_serve_ctx(
     config: &ProxyConfig,
     upstream_http: Option<crate::model::UpstreamEndpoint>,
     upstream_https: Option<crate::model::UpstreamEndpoint>,
-) {
+) -> Arc<crate::server::ServeContext> {
     let (registry, cert_services) = production_components();
 
     // 目标信任锚：系统根（生产——真实目标站点验证）；连接超时 30s。
@@ -424,24 +653,38 @@ fn spawn_serve(
             )
         );
     }
-    let ctx = Arc::new(serve_ctx);
-    tokio::spawn(async move {
-        crate::server::serve(forward_listener, ctx).await;
-    });
-    crate::log_info!(
-        "facade",
-        "serve started on {}: {}",
-        config.forwarding.ip,
-        config.forwarding.port
-    );
+    Arc::new(serve_ctx)
 }
 
-/// 端点参数校验。
-fn validate_endpoint(endpoint: &crate::model::ContainerEndpoint) -> Result<(), ProxyInitError> {
-    if endpoint.port == 0 {
-        return Err(ProxyInitError::InvalidEndpoint);
+/// 取当前 serve 上下文（**绑定时刻取定**）：proxy_init 已装配 → 其
+/// 上下文；未装配 → 惰性默认上下文（生产组件单例 + 系统根连接器；
+/// **不读上游代理 env**、推理路由空、裁决器默认装配——见
+/// [`bind_listener`] 上下文捕获说明）。默认上下文进程级单份缓存
+///（并发许可单一实例——16 上限全局成立）。
+fn serve_ctx() -> Arc<crate::server::ServeContext> {
+    {
+        let guard = crate::lock_util::recovered(SERVE_CTX.read(), "serve ctx");
+        if let Some(ctx) = guard.as_ref() {
+            return ctx.clone();
+        }
     }
-    Ok(())
+    // 升级写锁双检（防并发重复装配默认上下文）。
+    let mut guard = crate::lock_util::recovered(SERVE_CTX.write(), "serve ctx");
+    if let Some(ctx) = guard.as_ref() {
+        return ctx.clone();
+    }
+    let (registry, cert_services) = production_components();
+    let mut roots = rustls::RootCertStore::empty();
+    if let Err(e) = load_system_roots(&mut roots) {
+        crate::log_error!("facade", "system roots load failed: {e}");
+    }
+    let connector = Arc::new(crate::forward::TargetConnector::new(
+        Arc::new(roots),
+        std::time::Duration::from_secs(30),
+    ));
+    let ctx = Arc::new(crate::server::ServeContext::new(registry, cert_services, connector));
+    *guard = Some(ctx.clone());
+    ctx
 }
 
 /// 上游代理 env 变量（标准转发代理语义——小写优先，大写兜底；
@@ -534,14 +777,6 @@ fn init_inference_router(config: &ProxyConfig) -> Result<(), ProxyInitError> {
         return Err(ProxyInitError::InferenceInit);
     }
     Ok(())
-}
-
-/// bind 错误映射（forwarding）。
-fn map_forward_bind(e: std::io::Error) -> ProxyInitError {
-    match e.kind() {
-        std::io::ErrorKind::AddrInUse => ProxyInitError::ForwardingBind(BindError::PortInUse),
-        _ => ProxyInitError::ForwardingBind(BindError::InvalidPort),
-    }
 }
 
 /// K10 filter_config 结构校验（AR-002 说明书 4.3.2 规则——权威实现

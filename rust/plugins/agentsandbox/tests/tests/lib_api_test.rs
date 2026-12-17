@@ -16,15 +16,13 @@
 //! 旧 `ProxyLib` 实例化形态已退役——新 API 为模块级函数 + 全局运行态
 //! （proxy_init 一次性初始化）。本测试经 test-util 注入缝隔离全局态。
 
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use agentsandbox_proxy::facade::testing;
 use agentsandbox_proxy::logging::{LogEvent, LogKind, LogLevel, LogSinkError};
 use agentsandbox_proxy::model::{
-    CaCert, ContainerEndpoint, FilterConfig, HostRule, HostType, Policy, ProxyConfig, RuleAction,
-    RuleSet, TargetRule,
+    CaCert, FilterConfig, HostRule, HostType, Policy, ProxyConfig, RuleAction, RuleSet, TargetRule,
 };
 use agentsandbox_proxy::{
     set_container_ca, set_container_config, Action, Reason,
@@ -64,11 +62,22 @@ fn sample_fc(domain: &str) -> FilterConfig {
     }
 }
 
-fn mk_endpoint(port: u16) -> ContainerEndpoint {
-    ContainerEndpoint {
-        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        port,
-    }
+// proxy_init 参数校验（路由条目 host/url 空 → InvalidEndpoint；端口校验
+// 随绑定职能移交 bind_listener；成功路径含真实端口归 e2e 层）。
+#[tokio::test]
+async fn test_lib_api_proxy_init_validation() {
+    // 推理路由条目 host 空。
+    let cfg = ProxyConfig {
+        inference_routes: vec![agentsandbox_proxy::model::InferenceRoute {
+            host: String::new(),
+            url: "/v1/chat".to_string(),
+        }],
+        router_config_dir: None,
+    };
+    assert!(matches!(
+        agentsandbox_proxy::proxy_init(&cfg),
+        Err(agentsandbox_proxy::ProxyInitError::InvalidEndpoint)
+    ));
 }
 
 #[test]
@@ -136,20 +145,6 @@ fn test_lib_api_log_sink_contract() {
         levels,
         vec![LogLevel::Debug, LogLevel::Info, LogLevel::Warn, LogLevel::Error]
     );
-}
-
-// proxy_init 参数校验（端口 0 拒绝；成功路径含真实端口归 e2e 层）。
-#[tokio::test]
-async fn test_lib_api_proxy_init_validation() {
-    // 端口 0。
-    let cfg = ProxyConfig {
-        forwarding: mk_endpoint(0),
-        inference_routes: vec![],
-    };
-    assert!(matches!(
-        agentsandbox_proxy::proxy_init(&cfg),
-        Err(agentsandbox_proxy::ProxyInitError::InvalidEndpoint)
-    ));
 }
 
 fn sample_audit_entry() -> agentsandbox_proxy::model::AuditLogEntry {
