@@ -30,11 +30,11 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use agentsandbox_proxy::logging::{LogSink, LogSinkError};
-use agentsandbox_proxy::model::{
-    FilterConfig, ListenSpec, Policy, Protocol, ProxyConfig, ResolverOutput,
-};
+use agentsandbox_proxy::response::{LogHandler, LogHandlerError};
 use agentsandbox_proxy::{bind_listener, proxy_init};
+use agentsandbox_proxy::{
+    FilterConfig, FlowInfoType, ListenSpec, Policy, Protocol, ResolverOutput,
+};
 
 fn localhost(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
@@ -183,8 +183,8 @@ async fn plain_http_request(port: u16, host_header: &str) -> (u16, String) {
 }
 
 /// 丢弃型日志回调（保持回调已注册——无回调审计 fail-closed 关连接）。
-fn nop_sink() -> LogSink {
-    Arc::new(|_: &agentsandbox_proxy::logging::LogEvent| -> Result<(), LogSinkError> { Ok(()) })
+fn nop_sink() -> LogHandler {
+    Arc::new(|_: &agentsandbox_proxy::response::LogEvent| -> Result<(), LogHandlerError> { Ok(()) })
 }
 
 // proxy_init 装配（含上游代理 env）的上下文被 bind_listener 派生的
@@ -195,7 +195,7 @@ async fn stored_ctx_from_proxy_init_used_by_binding() {
     for k in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"] {
         std::env::remove_var(k);
     }
-    std::env::remove_var(agentsandbox_proxy::inference_uds::ROUTE_ENV_VAR);
+    std::env::remove_var(agentsandbox_proxy::utils::inference_uds::ROUTE_ENV_VAR);
 
     let authorities: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let upstream_port = spawn_upstream_bridge(authorities.clone()).await;
@@ -203,25 +203,29 @@ async fn stored_ctx_from_proxy_init_used_by_binding() {
     std::env::set_var("http_proxy", format!("http://127.0.0.1:{upstream_port}"));
 
     let port = free_port();
-    agentsandbox_proxy::set_container_config("c-ctx", fc_allow_all()).unwrap();
-    agentsandbox_proxy::register_identity_resolver(Arc::new(
-        |_src: SocketAddr, _target: SocketAddr, _proto: Protocol| {
-            Some(ResolverOutput {
-                policy_key: "c-ctx".to_string(),
-                binary_path: "/usr/bin/e2e-bin".to_string(),
-            })
-        },
-    ));
+    agentsandbox_proxy::set_filter_config("c-ctx", fc_allow_all()).unwrap();
+    agentsandbox_proxy::register_identity_resolver(
+        Arc::new(
+            |_src: SocketAddr,
+             _target: SocketAddr,
+             _proto: Protocol,
+             _ctx: Option<&(dyn std::any::Any + Send + Sync)>| {
+                Some(ResolverOutput {
+                    key: "c-ctx".to_string(),
+                    flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/e2e-bin".to_string())],
+                })
+            },
+        ),
+        None,
+    );
     // 丢弃型回调（本用例无捕获断言需求——审计 fail-closed 前提）。
-    agentsandbox_proxy::register_log_sink(nop_sink());
+    agentsandbox_proxy::register_log_handler(nop_sink());
 
-    proxy_init(&ProxyConfig {
-        inference_routes: vec![],
-        router_config_dir: None,
-    })
-    .unwrap();
+    // 启动契约（对齐参考）：bind_listener 先行绑定存储，proxy_init 无参
+    // 拉起 serve（上游 env 在此解析落全局运行态）。
     let bound = bind_listener(ListenSpec::Fixed(vec![localhost(port)])).unwrap();
     assert_eq!(bound, vec![localhost(port)]);
+    proxy_init().unwrap();
 
     // 明文转发经上游 CONNECT 桥到达目标（默认上下文无上游——直连，
     // 桥收不到 CONNECT；收到即 stored-ctx 生效证据）。

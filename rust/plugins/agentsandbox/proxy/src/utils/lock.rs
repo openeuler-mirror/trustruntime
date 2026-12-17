@@ -22,8 +22,8 @@
 //! 锁外执行），毒化前提是锁外/未来的程序 bug——恢复拿到的是变更前的
 //! 完整旧状态，fail-closed 方向不受影响。
 //!
-//! 告警经**外部 `log` 门面**直通全局 logger，不经 [`crate::logging::emit`]
-//! ——后者会触达 CALLBACK 锁，在 logging 模块自身锁恢复时构成重入死锁。
+//! 告警经**外部 `log` 门面**直通全局 logger，不经 [`crate::response::emit`]
+//! ——后者会触达 CALLBACK 锁，在 response 模块自身锁恢复时构成重入死锁。
 
 /// 锁获取结果（`Mutex/RwLock` 的 `lock/read/write`）→ 值/守卫。
 ///

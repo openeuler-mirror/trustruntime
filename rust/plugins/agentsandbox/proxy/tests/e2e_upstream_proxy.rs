@@ -22,20 +22,22 @@
 //! fake 上游为真实 CONNECT 桥（读 CONNECT 头 → 连真实目标 → 200 →
 //! 双向字节桥接），fake 目标为本地 TLS/明文 h1 服务。
 
+use agentsandbox_proxy::FlowInfoType;
 mod common;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentsandbox_proxy::cert::ContainerCertServices;
+use agentsandbox_proxy::config::global_config::Registry;
+use agentsandbox_proxy::config::upstream_env::UpstreamEndpoint;
 use agentsandbox_proxy::forward::TargetConnector;
-use agentsandbox_proxy::logging::{self, LogKind};
-use agentsandbox_proxy::model::{
+use agentsandbox_proxy::init::serve;
+use agentsandbox_proxy::response::{self, LogKind};
+use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::{
     Action, CaCert, FilterConfig, HostRule, HostType, Policy, Reason, RuleAction, RuleSet,
-    TargetRule, UpstreamEndpoint,
+    TargetRule,
 };
-use agentsandbox_proxy::registry::Registry;
-use agentsandbox_proxy::server::{serve, ServeContext};
 use common::{refused_target_port, TEST_DOMAIN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -63,12 +65,15 @@ fn fc(whitelist_domain: &str) -> FilterConfig {
 }
 
 fn register_test_resolver(registry: &Registry) {
-    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
-        Some(agentsandbox_proxy::model::ResolverOutput {
-            policy_key: "c-test".to_string(),
-            binary_path: "/usr/bin/e2e-bin".to_string(),
-        })
-    }));
+    registry.register_identity_resolver(
+        Arc::new(|_src, _dst, _proto, _ctx| {
+            Some(agentsandbox_proxy::ResolverOutput {
+                key: "c-test".to_string(),
+                flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/e2e-bin".to_string())],
+            })
+        }),
+        None,
+    );
 }
 
 /// 测试 CA 材料（进程内单份——客户端信任锚与服务端供证同一 CA）。
@@ -101,8 +106,8 @@ fn client_roots() -> rustls::RootCertStore {
 /// fake TLS 目标 acceptor（测试 CA 为目标域名签发）。
 fn target_tls_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -357,11 +362,11 @@ async fn setup_connect_core(
     upstream_https: Option<u16>,
     target_port: u16,
     with_ca: bool,
-) -> (u16, logging::testing::CaptureGuard) {
-    let capture = logging::testing::install_capture();
+) -> (u16, response::debug::testing::CaptureGuard) {
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
-    registry.set_container_config("c-test", config).unwrap();
+    registry.set_filter_config("c-test", config).unwrap();
     let cert_services = Arc::new(ContainerCertServices::new());
     if with_ca {
         let (ca_pem, key_pem) = test_ca_material();
@@ -381,18 +386,25 @@ async fn setup_connect_core(
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.target_port_override = Some(target_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    ctx.upstream_http = upstream_http.map(|p| UpstreamEndpoint {
-        host: "127.0.0.1".to_string(),
-        port: p,
-    });
-    ctx.upstream_https = upstream_https.map(|p| UpstreamEndpoint {
-        host: "127.0.0.1".to_string(),
-        port: p,
-    });
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    // 全局运行态注入（serve 经 production_* 单例取用）+ 目标/上游覆盖。
+    common::inject_runtime(registry, cert_services, connector);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    agentsandbox_proxy::config::upstream_env::set_upstream_http(upstream_http.map(|p| {
+        UpstreamEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: p,
+        }
+    }));
+    agentsandbox_proxy::config::upstream_env::set_upstream_https(upstream_https.map(|p| {
+        UpstreamEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: p,
+        }
+    }));
+    tokio::spawn(serve(listener));
     (port, capture)
 }
 
@@ -402,7 +414,7 @@ async fn setup_upstream(
     upstream_http: Option<u16>,
     upstream_https: Option<u16>,
     target_port: u16,
-) -> (u16, logging::testing::CaptureGuard) {
+) -> (u16, response::debug::testing::CaptureGuard) {
     setup_connect_core(
         fc(whitelist),
         upstream_http,
@@ -446,7 +458,7 @@ fn fc_path_deny(domain: &str) -> FilterConfig {
 }
 
 /// 审计条目提取。
-fn audits(capture: &logging::testing::CaptureGuard) -> Vec<logging::LogEvent> {
+fn audits(capture: &response::debug::testing::CaptureGuard) -> Vec<response::LogEvent> {
     capture
         .events()
         .into_iter()
@@ -749,11 +761,11 @@ fn recording_router(
 /// 装配推理分流 CONNECT serve（宿主命中路径——无需容器配置：AR-005
 /// 旁通过滤引擎；CA 注入供 CONNECT-MITM；目标覆盖指向 fake 目标）。
 async fn setup_inference_connect(
-    routes: Vec<agentsandbox_proxy::model::InferenceRoute>,
+    routes: Vec<agentsandbox_proxy::InferenceRoute>,
     router: Arc<dyn agentsandbox_inference::InferenceRouter>,
     target_port: u16,
-) -> (u16, logging::testing::CaptureGuard) {
-    let capture = logging::testing::install_capture();
+) -> (u16, response::debug::testing::CaptureGuard) {
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
     let cert_services = Arc::new(ContainerCertServices::new());
@@ -774,12 +786,15 @@ async fn setup_inference_connect(
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.target_port_override = Some(target_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    ctx.inference_routes = routes;
-    ctx.inference_router = router;
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    // 全局运行态注入（serve 经 production_* 单例取用）+ 目标/推理覆盖。
+    common::inject_runtime(registry, cert_services, connector);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    agentsandbox_proxy::config::global_config::set_inference_routes(routes, None);
+    agentsandbox_proxy::config::global_config::set_inference_router_override(Some(router));
+    tokio::spawn(serve(listener));
     (port, capture)
 }
 
@@ -918,7 +933,7 @@ async fn case_c6_inference_connect_forward_tunnel() {
 
     let target_port = spawn_raw_echo_target().await;
     let (router, seen) = recording_router(|_| inference_plain_result(InferenceResult::Forward));
-    let routes = vec![agentsandbox_proxy::model::InferenceRoute {
+    let routes = vec![agentsandbox_proxy::InferenceRoute {
         host: TEST_DOMAIN.to_string(),
         // url 带 /v1/chat——CONNECT 宿主匹配语义下仍命中（url 忽略）。
         url: "/v1/chat".to_string(),
@@ -960,7 +975,7 @@ async fn case_c7_inference_connect_block_403() {
 
     let target_port = spawn_raw_echo_target().await; // 不会被触达。
     let (router, _seen) = recording_router(|_| inference_plain_result(InferenceResult::Block));
-    let routes = vec![agentsandbox_proxy::model::InferenceRoute {
+    let routes = vec![agentsandbox_proxy::InferenceRoute {
         host: TEST_DOMAIN.to_string(),
         url: "/v1/chat".to_string(),
     }];
@@ -1123,7 +1138,7 @@ async fn case_c8_inference_connect_mitm_full_path() {
         let _ = req;
         inference_plain_result(InferenceResult::Forward)
     });
-    let routes = vec![agentsandbox_proxy::model::InferenceRoute {
+    let routes = vec![agentsandbox_proxy::InferenceRoute {
         host: TEST_DOMAIN.to_string(),
         url: "/v1/chat".to_string(),
     }];

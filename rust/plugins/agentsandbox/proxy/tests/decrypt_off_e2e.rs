@@ -27,13 +27,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentsandbox_proxy::ask::{ActionAskHandler, ActionAskRequest, ActionAskResponse, AskAction};
-use agentsandbox_proxy::logging::{self, LogKind};
-use agentsandbox_proxy::model::{
+use agentsandbox_proxy::config::global_config::Registry;
+use agentsandbox_proxy::init::serve;
+use agentsandbox_proxy::response::{self, LogKind};
+use agentsandbox_proxy::{
     Action, FeatureConfig, FilterConfig, HostRule, HostType, Policy, Reason, RuleAction, RuleSet,
     SystemConfig, TargetRule,
 };
-use agentsandbox_proxy::registry::Registry;
-use agentsandbox_proxy::server::{serve, ServeContext};
 use common::TEST_DOMAIN;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -156,8 +156,8 @@ fn target_client_roots() -> rustls::RootCertStore {
 /// 本地 TLS fake 目标（真实证书——端到端直通验证）。
 async fn tls_echo_target() -> u16 {
     let (ca_pem, key_pem) = test_target_ca();
-    let parsed = agentsandbox_proxy::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
         .issue(TEST_DOMAIN)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -226,16 +226,19 @@ async fn setup(
     fc: FilterConfig,
     handler: Option<Arc<dyn ActionAskHandler>>,
     target: (String, u16),
-) -> (u16, Arc<Registry>, logging::testing::CaptureGuard) {
-    let capture = logging::testing::install_capture();
+) -> (u16, Arc<Registry>, response::debug::testing::CaptureGuard) {
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
-    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
-        Some(agentsandbox_proxy::model::ResolverOutput {
-            policy_key: "c-test".to_string(),
-            binary_path: String::new(),
-        })
-    }));
-    registry.set_container_config("c-test", fc).unwrap();
+    registry.register_identity_resolver(
+        Arc::new(|_src, _dst, _proto, _ctx| {
+            Some(agentsandbox_proxy::ResolverOutput {
+                key: "c-test".to_string(),
+                flow_info: vec![],
+            })
+        }),
+        None,
+    );
+    registry.set_filter_config("c-test", fc).unwrap();
     registry.set_system_config(SystemConfig {
         feature_config: FeatureConfig {
             decrypt_enabled: false,
@@ -245,17 +248,18 @@ async fn setup(
     if let Some(h) = handler {
         registry.register_ask_handler(h);
     }
-    let cert_services = Arc::new(agentsandbox_proxy::cert::ContainerCertServices::new());
+    let cert_services = Arc::new(agentsandbox_proxy::utils::cert::ContainerCertServices::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connector = Arc::new(agentsandbox_proxy::forward::TargetConnector::new(
         Arc::new(target_client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry.clone(), cert_services, connector);
-    ctx.target_host_override = Some(target.0);
-    ctx.target_port_override = Some(target.1);
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    // 全局运行态注入（serve 经 production_* 单例取用）。
+    common::inject_runtime(registry.clone(), cert_services, connector);
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(target.0));
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target.1));
+    tokio::spawn(serve(listener));
     (port, registry, capture)
 }
 
@@ -370,8 +374,8 @@ async fn read_h1_response(
 }
 
 fn audits(
-    capture: &logging::testing::CaptureGuard,
-) -> Vec<agentsandbox_proxy::model::AuditLogEntry> {
+    capture: &response::debug::testing::CaptureGuard,
+) -> Vec<agentsandbox_proxy::AuditLogEntry> {
     capture
         .events()
         .into_iter()
@@ -520,10 +524,7 @@ async fn case_connect_ask() {
     assert_eq!(r.request.url_path, "/", "CONNECT 归一化 path");
     assert_eq!(r.request.domain, TEST_DOMAIN);
     assert_eq!(r.policy_key, "c-test");
-    assert_eq!(
-        r.connection.protocol,
-        agentsandbox_proxy::model::Protocol::Tcp
-    );
+    assert_eq!(r.connection.protocol, agentsandbox_proxy::Protocol::Tcp);
     assert_ne!(r.connection.source, r.connection.target, "分组字段区分");
 
     let entries = audits(&capture);
@@ -539,16 +540,19 @@ async fn case_connect_ask() {
 async fn case_toggle_back_to_mitm() {
     let target_port = tls_echo_target().await;
     // 装配带 CA 的 MITM 形态（初始降级模式，热更新切回）。
-    let capture = logging::testing::install_capture();
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
-    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
-        Some(agentsandbox_proxy::model::ResolverOutput {
-            policy_key: "c-test".to_string(),
-            binary_path: String::new(),
-        })
-    }));
+    registry.register_identity_resolver(
+        Arc::new(|_src, _dst, _proto, _ctx| {
+            Some(agentsandbox_proxy::ResolverOutput {
+                key: "c-test".to_string(),
+                flow_info: vec![],
+            })
+        }),
+        None,
+    );
     registry
-        .set_container_config("c-test", host_allow_fc(TEST_DOMAIN))
+        .set_filter_config("c-test", host_allow_fc(TEST_DOMAIN))
         .unwrap();
     // 初始降级模式。
     registry.set_system_config(SystemConfig {
@@ -557,13 +561,13 @@ async fn case_toggle_back_to_mitm() {
         },
         ask_timeout_ms: 300_000,
     });
-    let cert_services = Arc::new(agentsandbox_proxy::cert::ContainerCertServices::new());
+    let cert_services = Arc::new(agentsandbox_proxy::utils::cert::ContainerCertServices::new());
     // MITM CA（供切回后动态证书签发）——客户端信任同一 CA。
     let (ca_pem, key_pem) = mitm_ca_material();
     cert_services
         .set_ca(
             "c-test",
-            &agentsandbox_proxy::model::CaCert {
+            &agentsandbox_proxy::CaCert {
                 cert_pem: ca_pem.clone(),
                 key_pem,
             },
@@ -575,10 +579,13 @@ async fn case_toggle_back_to_mitm() {
         Arc::new(target_client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry.clone(), cert_services, connector);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    ctx.target_port_override = Some(target_port);
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    // 全局运行态注入（serve 经 production_* 单例取用）。
+    common::inject_runtime(registry.clone(), cert_services, connector);
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    tokio::spawn(serve(listener));
 
     // 降级阶段：透明 TLS 纯盲直通（真目标证书）+ 零审计。
     {

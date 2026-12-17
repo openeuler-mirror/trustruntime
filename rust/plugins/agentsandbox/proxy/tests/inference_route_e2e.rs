@@ -14,9 +14,10 @@
 //!
 //! 全链真实 TLS：客户端信任测试 CA（proxy MITM 动态供证同源），目标侧
 //! 为本地 TLS echo 服务（回显收到的 method/path/x-test 头/body——验证
-//! 转发到目标的最终形态）。fake router 经 ServeContext 注入（记录收到的
+//! 转发到目标的最终形态）。fake router 经运行态覆盖注入（记录收到的
 //! 完整请求 + 可配置三态决策）。
 
+use agentsandbox_proxy::FlowInfoType;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,14 +25,14 @@ use agentsandbox_inference::{
     InferenceModification, InferenceRequest, InferenceResult, InferenceRouteResult,
     InferenceRouter, ModifyAction, ModifyTarget,
 };
-use agentsandbox_proxy::cert::ContainerCertServices;
-use agentsandbox_proxy::logging::{self, LogKind};
-use agentsandbox_proxy::model::{
+use agentsandbox_proxy::config::global_config::Registry;
+use agentsandbox_proxy::init::serve;
+use agentsandbox_proxy::response::{self, LogKind};
+use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::{
     Action, CaCert, FilterConfig, HostRule, HostType, InferenceRoute, Policy, Reason, RuleAction,
     RuleSet, TargetRule,
 };
-use agentsandbox_proxy::registry::Registry;
-use agentsandbox_proxy::server::{serve, ServeContext};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -108,8 +109,8 @@ fn client_roots() -> rustls::RootCertStore {
 /// 以测试 CA 为目标域名签发证书的 TLS acceptor（目标信任锚一致性）。
 fn target_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -217,19 +218,22 @@ async fn spawn_proxy(
     router: Option<Arc<dyn InferenceRouter>>,
     filter: Option<FilterConfig>,
     target_port: u16,
-) -> (u16, logging::testing::CaptureGuard) {
-    let capture = logging::testing::install_capture();
+) -> (u16, response::debug::testing::CaptureGuard) {
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     // 连接级身份解析测试缝（生产为集成方回调——resolver 未注册时全部
     // 连接身份未解析 fail-closed）。
-    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
-        Some(agentsandbox_proxy::model::ResolverOutput {
-            policy_key: "c-test".to_string(),
-            binary_path: "/usr/bin/infer-bin".to_string(),
-        })
-    }));
+    registry.register_identity_resolver(
+        Arc::new(|_src, _dst, _proto, _ctx| {
+            Some(agentsandbox_proxy::ResolverOutput {
+                key: "c-test".to_string(),
+                flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/infer-bin".to_string())],
+            })
+        }),
+        None,
+    );
     if let Some(fc) = filter {
-        registry.set_container_config("c-test", fc).unwrap();
+        registry.set_filter_config("c-test", fc).unwrap();
     }
     let cert_services = Arc::new(ContainerCertServices::new());
     let (ca_pem, key_pem) = test_ca_material();
@@ -248,14 +252,21 @@ async fn spawn_proxy(
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.inference_routes = routes;
-    if let Some(r) = router {
-        ctx.inference_router = r;
-    }
-    ctx.target_port_override = Some(target_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    // 全局运行态注入（serve 经 production_* 单例取用）。
+    agentsandbox_proxy::config::global_config::set_components_override(Some((
+        registry,
+        cert_services,
+    )));
+    agentsandbox_proxy::forward::set_connector_override(Some(connector));
+    agentsandbox_proxy::config::global_config::set_target_port_override(None);
+    agentsandbox_proxy::config::global_config::set_target_host_override(None);
+    agentsandbox_proxy::config::global_config::set_inference_routes(routes, None);
+    agentsandbox_proxy::config::global_config::set_inference_router_override(router);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    tokio::spawn(serve(listener));
     (port, capture)
 }
 
@@ -353,7 +364,7 @@ fn allow_domain_fc(domain: &str) -> FilterConfig {
 }
 
 /// 审计事件过滤辅助。
-fn audit_events(capture: &logging::testing::CaptureGuard) -> Vec<logging::LogEvent> {
+fn audit_events(capture: &response::debug::testing::CaptureGuard) -> Vec<response::LogEvent> {
     capture
         .events()
         .into_iter()

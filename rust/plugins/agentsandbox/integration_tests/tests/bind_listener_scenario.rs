@@ -50,14 +50,23 @@ fn proxy_proc_binds_via_bind_listener_and_serves() {
     };
     let mut proxy = ProxyProc::spawn(env).expect("proxy_proc spawn 失败（新绑定流红灯）");
 
-    // 启动日志：新形态 "listening on"（bind_listener 返回的实际地址）。
+    // 启动日志：新形态 "listening on"（bind→init 双段后 proxy_init 拉起
+    // serve 时输出——pre-init bind 即端口可连，日志存在 proxy_init 完成前
+    // 的时序窗口，轮询等待吸收）。
     let expect = format!("listening on 127.0.0.1:{port}");
-    assert!(
-        proxy.stderr_lines().iter().any(|l| l.contains(&expect)),
-        "[bind_flow] 启动日志缺 {:?}，实际 stderr：\n{}",
-        expect,
-        proxy.stderr_lines().join("\n")
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if proxy.stderr_lines().iter().any(|l| l.contains(&expect)) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "[bind_flow] 启动日志缺 {:?}，实际 stderr：\n{}",
+            expect,
+            proxy.stderr_lines().join("\n")
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // 明文 HTTP 请求 → 完整服务管道 fail-closed（无容器配置 → 503）。
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("连接监听端口失败");

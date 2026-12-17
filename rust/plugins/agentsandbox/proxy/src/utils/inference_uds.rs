@@ -193,7 +193,8 @@ fn uds_exchange(path: &str, envelope: &UdsEnvelope) -> Option<UdsEnvelope> {
     let _ = stream.set_write_timeout(Some(UDS_TIMEOUT));
 
     // 写请求行（超时约束下的 write_all + flush）。
-    if let Err(e) = stream.write_all(line.as_bytes())
+    if let Err(e) = stream
+        .write_all(line.as_bytes())
         .and_then(|_| stream.write_all(b"\n"))
         .and_then(|_| stream.flush())
     {
@@ -283,7 +284,11 @@ pub fn uds_api_key(path: &str, req: &agentsandbox_inference::ApiKeyRequest) -> O
     )?;
     let parsed: UdsApiKeyResponse = serde_json::from_str(&resp.body).ok()?;
     if parsed.status != 0 {
-        crate::log_warn!("inference", "uds api key rejected: status={}", parsed.status);
+        crate::log_warn!(
+            "inference",
+            "uds api key rejected: status={}",
+            parsed.status
+        );
         return None;
     }
     Some(())
@@ -298,7 +303,7 @@ pub fn stub_api_key_for(model_id: &str) -> Option<String> {
 
 // ===== 分发器 =====
 
-/// 双模式分发 router（[`crate::server::ServeContext`] 默认装配）。
+/// 双模式分发 router（[`crate::config::global_config::production_inference_router`] 默认装配）。
 ///
 /// 每请求读 env（运行时可切换）：`HISEC_ROUT_PORT` 非空 → UDS 远程
 /// 裁决（失败 fail-closed Block）；否则本地直调注入的 router。
@@ -442,9 +447,7 @@ mod tests {
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
                     // 解包请求信封 → 响应对称信封（body = UdsResponse）。
-                    let resp_body = match serde_json::from_str::<UdsEnvelope>(
-                        line.trim_end(),
-                    ) {
+                    let resp_body = match serde_json::from_str::<UdsEnvelope>(line.trim_end()) {
                         Ok(env) if env.msg_type == MSG_TYPE_ROUTE => {
                             let resp = UdsResponse {
                                 result: 1,
