@@ -10,13 +10,14 @@
  * See the Mulan PSL v2 for more details.
  */
 
-//! 集成测试共享基建：测试 PKI（目标信任锚 + fake 目标服务端证书）与三类失败目标。
+//! 集成测试共享基建：测试 PKI（目标信任锚 + fake 目标服务端证书）、
+//! 三类失败目标与全局运行态注入缝。
 
 #![allow(dead_code)]
 
 use std::sync::Arc;
 
-use agentsandbox_proxy::cert::{parse_ca, CertIssuer, ParsedCa};
+use agentsandbox_proxy::utils::cert::{parse_ca, CertIssuer, ParsedCa};
 use rustls::RootCertStore;
 
 /// fake 目标域名（连接器 SNI 与服务端证书 SAN 一致）。
@@ -94,4 +95,27 @@ pub fn silent_target() -> u16 {
         held.extend(listener.incoming().flatten());
     });
     port
+}
+
+// ===== 全局运行态注入缝（serve 经 production_* 单例取用组件）=====
+
+/// 注入测试运行态组件（Registry + ContainerCertServices + 连接器）并
+/// 重置目标覆盖 / 推理路由 / 上游代理残留（每用例 setup 调用——测试间
+/// 经 capture guard 串行，覆盖生效无竞态）。
+pub fn inject_runtime(
+    registry: Arc<agentsandbox_proxy::config::global_config::Registry>,
+    cert_services: Arc<agentsandbox_proxy::utils::cert::ContainerCertServices>,
+    connector: Arc<agentsandbox_proxy::forward::TargetConnector>,
+) {
+    use agentsandbox_proxy::config::{global_config, upstream_env};
+    use agentsandbox_proxy::forward;
+    // 重置上一用例可能残留的目标/推理路由/上游代理覆盖。
+    global_config::set_target_port_override(None);
+    global_config::set_target_host_override(None);
+    global_config::set_inference_routes(vec![], None);
+    global_config::set_inference_router_override(None);
+    upstream_env::set_upstream_http(None);
+    upstream_env::set_upstream_https(None);
+    forward::set_connector_override(Some(connector));
+    global_config::set_components_override(Some((registry, cert_services)));
 }

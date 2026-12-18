@@ -28,7 +28,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::MutexGuard;
 
-use agentsandbox_proxy::model::ListenSpec;
+use agentsandbox_proxy::ListenSpec;
 use agentsandbox_proxy::{bind_listener, BindError};
 
 fn serial() -> MutexGuard<'static, ()> {

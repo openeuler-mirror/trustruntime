@@ -16,6 +16,7 @@
 //! 等待期 TCP 连接保活 + ask 请求契约字段 + 明文路径 ask + 规则命中
 //! 不触发 ask。
 
+use agentsandbox_proxy::FlowInfoType;
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,14 +24,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentsandbox_proxy::ask::{ActionAskHandler, ActionAskRequest, ActionAskResponse, AskAction};
-use agentsandbox_proxy::cert::ContainerCertServices;
-use agentsandbox_proxy::logging::{self, LogKind};
-use agentsandbox_proxy::model::{
+use agentsandbox_proxy::config::global_config::Registry;
+use agentsandbox_proxy::init::serve;
+use agentsandbox_proxy::response::{self, LogKind};
+use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::{
     Action, AuditEntryType, CaCert, FilterConfig, HostRule, HostType, Policy, Reason, RuleAction,
     RuleSet, SystemConfig, TargetRule, SCENARIO_LIB,
 };
-use agentsandbox_proxy::registry::Registry;
-use agentsandbox_proxy::server::{serve, ServeContext};
 use common::TEST_DOMAIN;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -161,8 +162,8 @@ async fn tls_client(
 /// e2e CA 为目标域名签发证书的 TLS acceptor。
 fn e2e_ca_target_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -236,16 +237,19 @@ async fn setup(
     handler: Option<Arc<dyn ActionAskHandler>>,
     ask_timeout_ms: Option<u64>,
     target: Option<(String, u16)>, // (host_override, port_override)
-) -> (u16, Arc<Registry>, logging::testing::CaptureGuard) {
-    let capture = logging::testing::install_capture();
+) -> (u16, Arc<Registry>, response::debug::testing::CaptureGuard) {
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
-    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
-        Some(agentsandbox_proxy::model::ResolverOutput {
-            policy_key: "c-test".to_string(),
-            binary_path: "/usr/bin/ask-e2e".to_string(),
-        })
-    }));
-    registry.set_container_config("c-test", fc).unwrap();
+    registry.register_identity_resolver(
+        Arc::new(|_src, _dst, _proto, _ctx| {
+            Some(agentsandbox_proxy::ResolverOutput {
+                key: "c-test".to_string(),
+                flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/ask-e2e".to_string())],
+            })
+        }),
+        None,
+    );
+    registry.set_filter_config("c-test", fc).unwrap();
     if let Some(h) = handler {
         registry.register_ask_handler(h);
     }
@@ -272,12 +276,13 @@ async fn setup(
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry.clone(), cert_services, connector);
+    // 全局运行态注入（serve 经 production_* 单例取用）。
+    common::inject_runtime(registry.clone(), cert_services, connector);
     if let Some((host, tport)) = target {
-        ctx.target_host_override = Some(host);
-        ctx.target_port_override = Some(tport);
+        agentsandbox_proxy::config::global_config::set_target_host_override(Some(host));
+        agentsandbox_proxy::config::global_config::set_target_port_override(Some(tport));
     }
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    tokio::spawn(serve(listener));
     (port, registry, capture)
 }
 
@@ -336,8 +341,8 @@ async fn read_h1_response(
 }
 
 fn audits(
-    capture: &logging::testing::CaptureGuard,
-) -> Vec<agentsandbox_proxy::model::AuditLogEntry> {
+    capture: &response::debug::testing::CaptureGuard,
+) -> Vec<agentsandbox_proxy::AuditLogEntry> {
     capture
         .events()
         .into_iter()
@@ -382,9 +387,12 @@ async fn case_ask_allowed_forwards() {
     assert_eq!(r.request.method, "GET");
     assert_eq!(r.request.url_path, "/v1/chat");
     assert_eq!(r.policy_key, "c-test");
-    assert_eq!(r.connection.protocol, agentsandbox_proxy::model::Protocol::Tcp);
+    assert_eq!(r.connection.protocol, agentsandbox_proxy::Protocol::Tcp);
     assert!(r.connection.source.ip().is_loopback(), "source=发起方对端");
-    assert!(r.connection.target.ip().is_loopback(), "target=本地监听地址");
+    assert!(
+        r.connection.target.ip().is_loopback(),
+        "target=本地监听地址"
+    );
     assert_ne!(
         r.connection.source, r.connection.target,
         "source/target 区分"

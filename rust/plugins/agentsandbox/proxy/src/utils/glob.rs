@@ -59,7 +59,7 @@ fn cache() -> &'static Mutex<HashMap<CacheKey, GlobMatcher>> {
 /// 仅程序不变量破坏时可到达：全字面转义后理论不可失败）。
 pub(crate) fn glob_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
     let key = (escape(pattern), case_insensitive);
-    let mut guard = crate::lock_util::recovered(cache().lock(), "glob cache");
+    let mut guard = crate::utils::lock::recovered(cache().lock(), "glob cache");
     if let Some(m) = guard.get(&key) {
         return m.is_match(text);
     }
@@ -103,7 +103,7 @@ mod tests {
         assert!(!glob_match("cat?", "cats", false));
         assert!(glob_match("/box/*/v[1]", "/box/x/v[1]", false));
         assert!(!glob_match("/box/*/v[1]", "/box/x/v1", false)); // 非字符类
-        // { } 字面（非交替）。
+                                                                 // { } 字面（非交替）。
         assert!(glob_match("{a,b}", "{a,b}", false));
         assert!(!glob_match("{a,b}", "a", false));
         // \ 字面（转义后）。

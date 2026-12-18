@@ -16,21 +16,22 @@
 //! 全链真实 TLS：测试客户端信任注入 CA（经 registry.inject_ca 注入 +
 //! CertService 供证），目标侧为本地 TLS fake 服务（h1）。
 
+use agentsandbox_proxy::FlowInfoType;
 mod common;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{refused_target_port, TestPki, TEST_DOMAIN};
-use agentsandbox_proxy::cert::ContainerCertServices;
-use agentsandbox_proxy::logging::{self, LogKind};
-use agentsandbox_proxy::model::{
+use agentsandbox_proxy::config::global_config::Registry;
+use agentsandbox_proxy::init::serve;
+use agentsandbox_proxy::response::{self, LogKind};
+use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::CaCert;
+use agentsandbox_proxy::{
     Action, FilterConfig, HostRule, HostType, Policy, Reason, RuleAction, RuleSet, TargetRule,
     SCENARIO_LIB,
 };
-use agentsandbox_proxy::model::CaCert;
-use agentsandbox_proxy::registry::Registry;
-use agentsandbox_proxy::server::{serve, ServeContext};
+use common::{refused_target_port, TestPki, TEST_DOMAIN};
 
 fn fc(whitelist_domain: &str) -> FilterConfig {
     FilterConfig {
@@ -58,21 +59,26 @@ fn fc(whitelist_domain: &str) -> FilterConfig {
 /// 注册固定身份 resolver（"c-test" + /usr/bin/e2e-bin）——连接级身份
 /// 解析测试缝（生产为集成方回调）。
 fn register_test_resolver(registry: &Registry) {
-    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
-        Some(agentsandbox_proxy::model::ResolverOutput {
-            policy_key: "c-test".to_string(),
-            binary_path: "/usr/bin/e2e-bin".to_string(),
-        })
-    }));
+    registry.register_identity_resolver(
+        Arc::new(|_src, _dst, _proto, _ctx| {
+            Some(agentsandbox_proxy::ResolverOutput {
+                key: "c-test".to_string(),
+                flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/e2e-bin".to_string())],
+            })
+        }),
+        None,
+    );
 }
 
 /// 装配 serve 全链（绑定临时端口 + 注入 CA/配置），返回 (端口, registry)。
-async fn setup(whitelist_domain: &str) -> (u16, Arc<Registry>, logging::testing::CaptureGuard) {
-    let capture = logging::testing::install_capture();
+async fn setup(
+    whitelist_domain: &str,
+) -> (u16, Arc<Registry>, response::debug::testing::CaptureGuard) {
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
     // 注入 CA（同时供 CertService——facade 生产路径为注入即供证；此处
-    // 直接构造 serve 上下文，手动同步）。
+    // 经全局运行态注入缝手动同步）。
     let pki = TestPki::new();
     let cert_services = Arc::new(ContainerCertServices::new());
     // 经 registry 注入需 ca_validator；直接 set_ca 等价（供证面一致）。
@@ -80,13 +86,17 @@ async fn setup(whitelist_domain: &str) -> (u16, Arc<Registry>, logging::testing:
     cert_services
         .set_ca(
             "c-test",
-            &CaCert { cert_pem: ca_cert_pem.clone(), key_pem: ca_key_pem.clone() },
+            &CaCert {
+                cert_pem: ca_cert_pem.clone(),
+                key_pem: ca_key_pem.clone(),
+            },
         )
         .unwrap();
     // parse_ca 预检（材料有效性——与生产 validator 行为一致性锚点）。
-    let _ = agentsandbox_proxy::cert::parse_ca(&ca_cert_pem, &ca_key_pem).is_ok();
+    let _ = agentsandbox_proxy::utils::cert::parse_ca(&ca_cert_pem, &ca_key_pem).is_ok();
     // registry 侧同步持有（inject_ca 经 validator 校验 + CaMaterial 记账）。
-    registry.set_container_config("c-test", fc(whitelist_domain))
+    registry
+        .set_filter_config("c-test", fc(whitelist_domain))
         .unwrap();
 
     // 客户端信任锚 = 测试 CA。
@@ -105,8 +115,8 @@ async fn setup(whitelist_domain: &str) -> (u16, Arc<Registry>, logging::testing:
         Arc::new(client_roots.clone()),
         Duration::from_secs(5),
     ));
-    let ctx = Arc::new(ServeContext::new(registry.clone(), cert_services, connector));
-    tokio::spawn(serve(listener, ctx));
+    common::inject_runtime(registry.clone(), cert_services, connector);
+    tokio::spawn(serve(listener));
     let _ = pki;
     (port, registry, capture)
 }
@@ -146,12 +156,13 @@ async fn tls_client(
     connector.connect(name, tcp).await.unwrap()
 }
 
-
 /// 以 e2e CA 为目标域名签发证书的 TLS acceptor（connector 信任锚一致性）。
 fn e2e_ca_target_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::cert::CertIssuer::new(parsed).issue(domain).unwrap();
+    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
+        .issue(domain)
+        .unwrap();
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(issued.chain, issued.key)
@@ -279,12 +290,20 @@ async fn case_e2e_target_failure_returns_502() {
 
 // E2E-3：配置缺失 → 503 + 审计 config_not_found。
 async fn case_e2e_config_missing_returns_503() {
-    let capture = logging::testing::install_capture();
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
     let cert_services = Arc::new(ContainerCertServices::new());
     let (ca_pem, key_pem) = test_ca_material();
-    cert_services.set_ca("c-test", &CaCert { cert_pem: ca_pem.clone(), key_pem: key_pem.clone() }).unwrap();
+    cert_services
+        .set_ca(
+            "c-test",
+            &CaCert {
+                cert_pem: ca_pem.clone(),
+                key_pem: key_pem.clone(),
+            },
+        )
+        .unwrap();
     // 未 set_filter_config。
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -292,8 +311,8 @@ async fn case_e2e_config_missing_returns_503() {
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let ctx = Arc::new(ServeContext::new(registry, cert_services, connector));
-    tokio::spawn(serve(listener, ctx));
+    common::inject_runtime(registry, cert_services, connector);
+    tokio::spawn(serve(listener));
 
     let roots = client_roots();
     let mut io = tls_client(port, &roots).await;
@@ -305,7 +324,10 @@ async fn case_e2e_config_missing_returns_503() {
         .filter(|e| e.kind == LogKind::Audit)
         .collect();
     assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0].audit.as_ref().unwrap().reason, Reason::ConfigNotFound);
+    assert_eq!(
+        audits[0].audit.as_ref().unwrap().reason,
+        Reason::ConfigNotFound
+    );
 }
 
 // E2E-4：keep-alive 逐请求求值（同连接混 allow/deny——Q3 绕过面修复锁定）。
@@ -322,7 +344,8 @@ async fn case_e2e_keepalive_per_request_evaluation() {
         assert_eq!(status, 403);
     }
     // 热更新配置：白名单加入 TEST_DOMAIN。
-    registry.set_container_config("c-test", fc(TEST_DOMAIN))
+    registry
+        .set_filter_config("c-test", fc(TEST_DOMAIN))
         .unwrap();
     // 第二请求（新连接，SNI 同）：经热更新配置 → allow（目标失败 502，
     // 但证明每请求取最新配置——非连接级缓存）。
@@ -337,13 +360,14 @@ async fn case_e2e_keepalive_per_request_evaluation() {
         .filter(|e| e.kind == LogKind::Audit)
         .collect();
     assert_eq!(audits.len(), 2);
-    assert_eq!(audits[0].audit.as_ref().unwrap().reason, Reason::DefaultPolicy);
-    assert!(
-        matches!(
-            audits[1].audit.as_ref().unwrap().reason,
-            Reason::TargetTlsError | Reason::ConnectionRefused | Reason::ConnectionTimeout
-        )
+    assert_eq!(
+        audits[0].audit.as_ref().unwrap().reason,
+        Reason::DefaultPolicy
     );
+    assert!(matches!(
+        audits[1].audit.as_ref().unwrap().reason,
+        Reason::TargetTlsError | Reason::ConnectionRefused | Reason::ConnectionTimeout
+    ));
 }
 
 // E2E-5：无 SNI 连接被拒（TLS 层——无 HTTP 响应）。
@@ -366,21 +390,31 @@ async fn case_e2e_no_sni_rejected() {
 
 // E2E-6：IPv6 监听全链（::1 绑定 + h1 请求 403 路径）。
 async fn case_e2e_ipv6_listener_full_chain() {
-    let capture = logging::testing::install_capture();
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
-    registry.set_container_config("c-test", fc("other.example.com")).unwrap();
+    registry
+        .set_filter_config("c-test", fc("other.example.com"))
+        .unwrap();
     let cert_services = Arc::new(ContainerCertServices::new());
     let (ca_pem, key_pem) = test_ca_material();
-    cert_services.set_ca("c-test", &CaCert { cert_pem: ca_pem.clone(), key_pem: key_pem.clone() }).unwrap();
+    cert_services
+        .set_ca(
+            "c-test",
+            &CaCert {
+                cert_pem: ca_pem.clone(),
+                key_pem: key_pem.clone(),
+            },
+        )
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connector = Arc::new(agentsandbox_proxy::forward::TargetConnector::new(
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let ctx = Arc::new(ServeContext::new(registry, cert_services, connector));
-    tokio::spawn(serve(listener, ctx));
+    common::inject_runtime(registry, cert_services, connector);
+    tokio::spawn(serve(listener));
 
     let tcp = tokio::net::TcpStream::connect(("::1", port)).await.unwrap();
     let mut config = rustls::ClientConfig::builder()
@@ -403,7 +437,7 @@ async fn case_e2e_ipv6_listener_full_chain() {
 // E2E-7：本地 fake 目标 allow 全链（真实 status_code——Q6 修复锁定）。
 // 目标地址经 DNS 指向本地不可行（SNI 域名固定）——以 custom target_host
 // 注入形态验证：此用例直接驱动 forward_request 级验证过于复杂，改为经
-// ServeContext 的目标端口可配置化（见 ServeContext::with_target_port）。
+// 全局运行态的目标端口覆盖注入缝（见 config::global_config::set_target_port_override）。
 async fn case_e2e_allow_forwards_with_real_status_code() {
     // fake 目标（本地 TLS h1 echo；e2e CA 证书——connector 信任锚一致）。
     let target_port = {
@@ -412,19 +446,23 @@ async fn case_e2e_allow_forwards_with_real_status_code() {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             loop {
-                let Ok((tcp, _)) = listener.accept().await else { continue };
-                let Ok(mut tls) = acceptor.clone().accept(tcp).await else { continue };
+                let Ok((tcp, _)) = listener.accept().await else {
+                    continue;
+                };
+                let Ok(mut tls) = acceptor.clone().accept(tcp).await else {
+                    continue;
+                };
                 let mut buf = vec![0u8; 4096];
                 while let Ok(n) = tls.read(&mut buf).await {
                     if n == 0 || buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
                         let body = b"target-response";
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                            body.len()
-                        );
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
                         let _ = tls.write_all(resp.as_bytes()).await;
                         let _ = tls.write_all(body).await;
-                        if n == 0 { break; }
+                        if n == 0 {
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -433,24 +471,35 @@ async fn case_e2e_allow_forwards_with_real_status_code() {
         port
     };
 
-    let capture = logging::testing::install_capture();
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
-    registry.set_container_config("c-test", fc(TEST_DOMAIN)).unwrap();
+    registry
+        .set_filter_config("c-test", fc(TEST_DOMAIN))
+        .unwrap();
     let cert_services = Arc::new(ContainerCertServices::new());
     let (ca_pem, key_pem) = test_ca_material();
-    cert_services.set_ca("c-test", &CaCert { cert_pem: ca_pem.clone(), key_pem: key_pem.clone() }).unwrap();
+    cert_services
+        .set_ca(
+            "c-test",
+            &CaCert {
+                cert_pem: ca_pem.clone(),
+                key_pem: key_pem.clone(),
+            },
+        )
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connector = Arc::new(agentsandbox_proxy::forward::TargetConnector::new(
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.target_port_override = Some(target_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    let ctx = Arc::new(ctx);
-    tokio::spawn(serve(listener, ctx));
+    common::inject_runtime(registry, cert_services, connector);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    tokio::spawn(serve(listener));
 
     let roots = client_roots();
     let mut io = tls_client(port, &roots).await;
@@ -475,23 +524,35 @@ async fn case_e2e_allow_forwards_with_real_status_code() {
 // E2E-8：目标拒绝（端口释放）→ 502 + connection_refused 精确归因。
 async fn case_e2e_target_refused_maps_502() {
     let refused_port = refused_target_port();
-    let capture = logging::testing::install_capture();
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
-    registry.set_container_config("c-test", fc(TEST_DOMAIN)).unwrap();
+    registry
+        .set_filter_config("c-test", fc(TEST_DOMAIN))
+        .unwrap();
     let cert_services = Arc::new(ContainerCertServices::new());
     let (ca_pem, key_pem) = test_ca_material();
-    cert_services.set_ca("c-test", &CaCert { cert_pem: ca_pem.clone(), key_pem: key_pem.clone() }).unwrap();
+    cert_services
+        .set_ca(
+            "c-test",
+            &CaCert {
+                cert_pem: ca_pem.clone(),
+                key_pem: key_pem.clone(),
+            },
+        )
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connector = Arc::new(agentsandbox_proxy::forward::TargetConnector::new(
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.target_port_override = Some(refused_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    common::inject_runtime(registry, cert_services, connector);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(refused_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    tokio::spawn(serve(listener));
 
     let roots = client_roots();
     let mut io = tls_client(port, &roots).await;
@@ -502,7 +563,10 @@ async fn case_e2e_target_refused_maps_502() {
         .into_iter()
         .filter(|e| e.kind == LogKind::Audit)
         .collect();
-    assert_eq!(audits[0].audit.as_ref().unwrap().reason, Reason::ConnectionRefused);
+    assert_eq!(
+        audits[0].audit.as_ref().unwrap().reason,
+        Reason::ConnectionRefused
+    );
 }
 
 // E2E-9：Upgrade/WebSocket——101 后双向字节透传。
@@ -514,8 +578,12 @@ async fn case_e2e_upgrade_tunnel_bidirectional() {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             loop {
-                let Ok((tcp, _)) = listener.accept().await else { continue };
-                let Ok(mut tls) = acceptor.clone().accept(tcp).await else { continue };
+                let Ok((tcp, _)) = listener.accept().await else {
+                    continue;
+                };
+                let Ok(mut tls) = acceptor.clone().accept(tcp).await else {
+                    continue;
+                };
                 let mut buf = vec![0u8; 4096];
                 // 读升级请求头。
                 while let Ok(n) = tls.read(&mut buf).await {
@@ -538,23 +606,35 @@ async fn case_e2e_upgrade_tunnel_bidirectional() {
         port
     };
 
-    let capture = logging::testing::install_capture();
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
-    registry.set_container_config("c-test", fc(TEST_DOMAIN)).unwrap();
+    registry
+        .set_filter_config("c-test", fc(TEST_DOMAIN))
+        .unwrap();
     let cert_services = Arc::new(ContainerCertServices::new());
     let (ca_pem, key_pem) = test_ca_material();
-    cert_services.set_ca("c-test", &CaCert { cert_pem: ca_pem.clone(), key_pem: key_pem.clone() }).unwrap();
+    cert_services
+        .set_ca(
+            "c-test",
+            &CaCert {
+                cert_pem: ca_pem.clone(),
+                key_pem: key_pem.clone(),
+            },
+        )
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connector = Arc::new(agentsandbox_proxy::forward::TargetConnector::new(
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.target_port_override = Some(target_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    common::inject_runtime(registry, cert_services, connector);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    tokio::spawn(serve(listener));
 
     // 发起方：rustls + 手写 h1 升级（读 101 后转原始字节——经 rustls 流
     // 承载升级后帧，TLS 记录层透传）。
@@ -601,9 +681,6 @@ async fn case_e2e_upgrade_tunnel_bidirectional() {
     assert_eq!(entry.action, Action::Allow);
     assert_eq!(entry.status_code, 101);
 }
-
-
-
 
 // ===== 明文 HTTP 路径（首字节嗅探，2026-09-01 方案 B）=====
 
@@ -662,33 +739,41 @@ async fn read_h1_response(
 
 /// 装配明文路径 serve（CA 注入——供混协议用例的 TLS 路径；纯明文用例
 /// 不受影响：CA 仅 MITM 需要，明文行为与注入无关）。
-async fn setup_plain() -> (
-    u16,
-    Arc<Registry>,
-    logging::testing::CaptureGuard,
-) {
-    let capture = logging::testing::install_capture();
+async fn setup_plain() -> (u16, Arc<Registry>, response::debug::testing::CaptureGuard) {
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
-    registry.set_container_config("c-test", fc("other.example.com")).unwrap();
+    registry
+        .set_filter_config("c-test", fc("other.example.com"))
+        .unwrap();
     let cert_services = Arc::new(ContainerCertServices::new());
     let (ca_pem, key_pem) = test_ca_material();
-    cert_services.set_ca("c-test", &CaCert { cert_pem: ca_pem.clone(), key_pem: key_pem.clone() }).unwrap();
+    cert_services
+        .set_ca(
+            "c-test",
+            &CaCert {
+                cert_pem: ca_pem.clone(),
+                key_pem: key_pem.clone(),
+            },
+        )
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connector = Arc::new(agentsandbox_proxy::forward::TargetConnector::new(
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let ctx = Arc::new(ServeContext::new(registry.clone(), cert_services, connector));
-    tokio::spawn(serve(listener, ctx));
+    common::inject_runtime(registry.clone(), cert_services, connector);
+    tokio::spawn(serve(listener));
     (port, registry, capture)
 }
 
 // E2E-10：明文 deny（Host 不在白名单）→ 403 + 审计 domain=Host 值。
 async fn case_e2e10_plain_deny_403() {
     let (port, _registry, capture) = setup_plain().await;
-    let mut io = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     let (status, body) = plain_request(&mut io, TEST_DOMAIN, "GET /v1/chat").await;
     assert_eq!(status, 403, "body = {body}");
     let audits: Vec<_> = capture
@@ -713,18 +798,20 @@ async fn case_e2e11_plain_allow_forwards() {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             loop {
-                let Ok((mut tcp, _)) = listener.accept().await else { continue };
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    continue;
+                };
                 let mut buf = vec![0u8; 4096];
                 while let Ok(n) = tcp.read(&mut buf).await {
                     if n == 0 || buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
                         let body = b"plain-target-response";
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                            body.len()
-                        );
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
                         let _ = tcp.write_all(resp.as_bytes()).await;
                         let _ = tcp.write_all(body).await;
-                        if n == 0 { break; }
+                        if n == 0 {
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -733,10 +820,12 @@ async fn case_e2e11_plain_allow_forwards() {
         port
     };
 
-    let capture = logging::testing::install_capture();
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
-    registry.set_container_config("c-test", fc(TEST_DOMAIN)).unwrap();
+    registry
+        .set_filter_config("c-test", fc(TEST_DOMAIN))
+        .unwrap();
     let cert_services = Arc::new(ContainerCertServices::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -744,14 +833,19 @@ async fn case_e2e11_plain_allow_forwards() {
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.target_port_override = Some(target_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    common::inject_runtime(registry, cert_services, connector);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    tokio::spawn(serve(listener));
 
-    let mut io = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     // Host 带端口——domain 剥端口后求值。
-    let (status, body) = plain_request(&mut io, &format!("{TEST_DOMAIN}:8080"), "GET /v1/chat").await;
+    let (status, body) =
+        plain_request(&mut io, &format!("{TEST_DOMAIN}:8080"), "GET /v1/chat").await;
     assert_eq!(status, 200, "body = {body}");
     assert_eq!(body, "plain-target-response");
     let audits: Vec<_> = capture
@@ -769,7 +863,9 @@ async fn case_e2e11_plain_allow_forwards() {
 // E2E-12：明文无 Host（HTTP/1.0 形态）→ 503 + 审计 config_not_found（决策 2）。
 async fn case_e2e12_plain_no_host_503() {
     let (port, _registry, capture) = setup_plain().await;
-    let mut io = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     // HTTP/1.0 形态：无 Host 头。
     io.write_all(b"GET /x HTTP/1.0\r\n\r\n").await.unwrap();
     let (status, _body) = read_h1_response(&mut io).await;
@@ -780,21 +876,30 @@ async fn case_e2e12_plain_no_host_503() {
         .filter(|e| e.kind == LogKind::Audit)
         .collect();
     assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0].audit.as_ref().unwrap().reason, Reason::ConfigNotFound);
+    assert_eq!(
+        audits[0].audit.as_ref().unwrap().reason,
+        Reason::ConfigNotFound
+    );
 }
 
 // E2E-13：同端口混协议——先 TLS（403）再明文（403），两路径均正常服务。
 async fn case_e2e13_mixed_protocol_same_port() {
     let (port, registry, _capture) = setup_plain().await;
-    registry.set_container_config("c-test", fc("allowed.example.com")).unwrap();
+    registry
+        .set_filter_config("c-test", fc("allowed.example.com"))
+        .unwrap();
     // TLS 连接（SNI=TEST_DOMAIN 不在白名单 → 403）。
     let roots = client_roots();
     let mut tls_io = tls_client(port, &roots).await;
     let (status, _) = send_request(&mut tls_io, "GET", "/tls").await;
     assert_eq!(status, 403);
     // 明文连接（Host=TEST_DOMAIN 不在白名单 → 403）。
-    registry.set_container_config("c-test", fc("other.example.com")).unwrap();
-    let mut plain_io = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    registry
+        .set_filter_config("c-test", fc("other.example.com"))
+        .unwrap();
+    let mut plain_io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     let (status, _) = plain_request(&mut plain_io, TEST_DOMAIN, "GET /plain").await;
     assert_eq!(status, 403);
 }
@@ -807,7 +912,9 @@ async fn case_e2e14_plain_upgrade_tunnel() {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             loop {
-                let Ok((mut tcp, _)) = listener.accept().await else { continue };
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    continue;
+                };
                 let mut buf = vec![0u8; 4096];
                 while let Ok(n) = tcp.read(&mut buf).await {
                     if n == 0 || buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
@@ -828,10 +935,12 @@ async fn case_e2e14_plain_upgrade_tunnel() {
         port
     };
 
-    let capture = logging::testing::install_capture();
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
-    registry.set_container_config("c-test", fc(TEST_DOMAIN)).unwrap();
+    registry
+        .set_filter_config("c-test", fc(TEST_DOMAIN))
+        .unwrap();
     let cert_services = Arc::new(ContainerCertServices::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -839,12 +948,16 @@ async fn case_e2e14_plain_upgrade_tunnel() {
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.target_port_override = Some(target_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    common::inject_runtime(registry, cert_services, connector);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    tokio::spawn(serve(listener));
 
-    let mut io = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     let upgrade = format!(
         "GET /chat HTTP/1.1\r\nHost: {TEST_DOMAIN}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     );
@@ -890,10 +1003,12 @@ async fn case_e2e14_plain_upgrade_tunnel() {
 // E2E-15：CA 未注入——明文照常服务（决策 3），TLS 被拒。
 async fn case_e2e15_no_ca_plain_serves_tls_rejected() {
     // 专用无 CA 装配（setup_plain 已注入 CA 供混协议用例）。
-    let capture = logging::testing::install_capture();
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
     register_test_resolver(&registry);
-    registry.set_container_config("c-test", fc("other.example.com")).unwrap();
+    registry
+        .set_filter_config("c-test", fc("other.example.com"))
+        .unwrap();
     let cert_services = Arc::new(ContainerCertServices::new()); // 不注入 CA。
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -901,24 +1016,32 @@ async fn case_e2e15_no_ca_plain_serves_tls_rejected() {
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    tokio::spawn(serve(
-        listener,
-        Arc::new(ServeContext::new(registry, cert_services, connector)),
-    ));
+    common::inject_runtime(registry, cert_services, connector);
+    tokio::spawn(serve(listener));
     let _ = capture;
-    let mut io = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     let (status, _) = plain_request(&mut io, TEST_DOMAIN, "GET /x").await;
-    assert_eq!(status, 403, "无 CA 时明文照常服务（403=策略拒绝，非 TLS 层关闭）");
+    assert_eq!(
+        status, 403,
+        "无 CA 时明文照常服务（403=策略拒绝，非 TLS 层关闭）"
+    );
     // TLS 连接：无 CA → TLS 层拒绝（握手失败）。
     let roots = client_roots();
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     let mut config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let name = rustls::pki_types::ServerName::try_from(TEST_DOMAIN.to_string()).unwrap();
-    assert!(connector.connect(name, tcp).await.is_err(), "无 CA 时 TLS 必须被拒");
+    assert!(
+        connector.connect(name, tcp).await.is_err(),
+        "无 CA 时 TLS 必须被拒"
+    );
 }
 
 // 主入口：顺序执行全部场景（全局日志回调槽互斥——并行测试会交叉污染，

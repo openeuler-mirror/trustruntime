@@ -25,13 +25,13 @@
 //!   同等过滤能力；客户端须信任容器 CA）；
 //! - **出站**：`http_proxy`/`https_proxy` 设置时经上游转发，未设直连。
 
-use agentsandbox_proxy::facade::{
+use agentsandbox_proxy::response::{LogEvent, LogHandler, LogHandlerError};
+use agentsandbox_proxy::PolicyKeyResolver;
+use agentsandbox_proxy::{
     bind_listener, proxy_init, register_ask_handler, register_identity_resolver,
-    register_log_sink, set_system_config,
+    register_log_handler, set_inference_routes, set_system_config,
 };
-use agentsandbox_proxy::logging::{LogEvent, LogSinkError};
-use agentsandbox_proxy::model::{CaCert, InferenceRoute, ListenSpec, ProxyConfig, SystemConfig};
-use agentsandbox_proxy::registry::Resolver;
+use agentsandbox_proxy::{CaCert, InferenceRoute, ListenSpec, SystemConfig};
 use agentsandbox_proxy_proc::{
     create_ebpf_resolver, set_global_ca, ConfigReceiver, ProcAskHandler,
 };
@@ -65,7 +65,7 @@ fn run() -> anyhow::Result<()> {
     let config = ProxyProcConfig::from_env()?;
     load_ca(&config)?;
     register_ebpf_resolver()?;
-    setup_log_sink();
+    setup_log_handler();
     // 系统级开关 + ask 决议通道（2026-12）：先于 start_proxy——serve 起
     // 即生效（无窗口）。env 未设 → 库默认值（行为零差异）；装配经
     // `set_system_config` 落 registry（热读语义由库侧承接）。
@@ -94,7 +94,7 @@ fn run() -> anyhow::Result<()> {
 /// `set_api_key` 管理消息后续补发）——管理面操作不做流量面 fail-closed。
 fn apply_startup_api_key(config: &ProxyProcConfig) {
     if let Some(req) = &config.api_key {
-        if let Err(e) = agentsandbox_proxy::facade::set_api_key(req.clone()) {
+        if let Err(e) = agentsandbox_proxy::set_api_key(req.clone()) {
             eprintln!(
                 "[WARN] proxy_proc: startup set_api_key delivery failed: {:?}",
                 e
@@ -160,25 +160,27 @@ fn register_ebpf_resolver() -> anyhow::Result<()> {
             e
         );
     }
-    let resolver: Resolver = create_ebpf_resolver(loader);
-    register_identity_resolver(resolver);
+    let resolver: PolicyKeyResolver = create_ebpf_resolver(loader);
+    register_identity_resolver(resolver, None);
     Ok(())
 }
 
 // ---- Log sink registration ----
 
-fn setup_log_sink() {
-    let sink: agentsandbox_proxy::logging::LogSink =
-        Arc::new(|event: &LogEvent| -> Result<(), LogSinkError> {
-            eprintln!("[AUDIT] {}", event.message);
-            Ok(())
-        });
-    register_log_sink(sink);
+fn setup_log_handler() {
+    let sink: LogHandler = Arc::new(|event: &LogEvent| -> Result<(), LogHandlerError> {
+        eprintln!("[AUDIT] {}", event.message);
+        Ok(())
+    });
+    register_log_handler(sink);
 }
 
 // ---- Proxy serve startup ----
 
 fn start_proxy(config: &ProxyProcConfig) -> anyhow::Result<()> {
+    // 启动契约（对齐参考实现）：配置先行注入（set_*），绑定先行存储
+    // （bind_listener——pre-init 仅绑定不拉 serve），最后 proxy_init()
+    // 无参拉起 serve（推理库初始化 + 上游 env + serve 启动一体）。
     match config.listen_ip {
         std::net::IpAddr::V4(v4) => {
             if v4.is_unspecified() {
@@ -194,20 +196,21 @@ fn start_proxy(config: &ProxyProcConfig) -> anyhow::Result<()> {
             }
         }
     }
-    let proxy_config = ProxyConfig {
-        inference_routes: config.inference_route.iter().cloned().collect(),
-        // 推理库初始化载体（AR-005）：env AGENT_ROUTER_CONFIG_DIR → 指定
-        // 目录；未设 → None（proxy_init 内 init_default——内嵌默认配置）。
-        router_config_dir: config.agent_router_config_dir.clone(),
-    };
-    proxy_init(&proxy_config).map_err(|e| anyhow::anyhow!("proxy_init failed: {:?}", e))?;
-    // 端口绑定（2026-12 职责拆分）：proxy_init 只装配，绑定由
-    // bind_listener 承担——Fixed 单地址（env LISTEN_ADDR/PORT）。
+    // 推理路由配置注入（AR-005）：路由列表 + 推理库配置目录（env
+    // AGENT_ROUTER_CONFIG_DIR → 指定目录；未设 → None 即内嵌默认配置）
+    // 经公开 setter 先行注入——proxy_init 期消费。
+    set_inference_routes(
+        config.inference_route.iter().cloned().collect(),
+        config.agent_router_config_dir.clone(),
+    );
+    // 绑定先行（pre-init 仅存储监听集——Fixed 单地址，env LISTEN_ADDR/PORT）。
     let spec = ListenSpec::Fixed(vec![std::net::SocketAddr::new(
         config.listen_ip,
         config.listen_port,
     )]);
     let bound = bind_listener(spec).map_err(|e| anyhow::anyhow!("bind_listener failed: {e}"))?;
+    // 拉起服务（一次性）：推理库初始化 + 上游代理 env 解析 + serve 启动。
+    proxy_init().map_err(|e| anyhow::anyhow!("proxy_init failed: {:?}", e))?;
     let bound_list = bound
         .iter()
         .map(|a| a.to_string())
@@ -260,7 +263,7 @@ struct ProxyProcConfig {
     /// 启动期 API key 配置（AGENTSANDBOX_API_KEY——2026-09-17）。
     api_key: Option<agentsandbox_proxy::ApiKeyRequest>,
     /// 推理路由真实库配置目录（AGENT_ROUTER_CONFIG_DIR——可选）：
-    /// 装配进 `ProxyConfig.router_config_dir`，由 `proxy_init` 统一
+    /// 经 `set_inference_routes` 注入，由 `proxy_init` 统一
     /// 初始化（未设 → 内嵌默认配置）。
     agent_router_config_dir: Option<String>,
 }
@@ -346,9 +349,7 @@ fn parse_system_config() -> anyhow::Result<SystemConfig> {
 }
 
 /// decrypt 开关解析（纯函数——便于单测）：None → 默认 true。
-fn parse_decrypt_enabled(
-    raw: Option<&str>,
-) -> anyhow::Result<agentsandbox_proxy::model::FeatureConfig> {
+fn parse_decrypt_enabled(raw: Option<&str>) -> anyhow::Result<agentsandbox_proxy::FeatureConfig> {
     let decrypt_enabled = match raw {
         None | Some("true") => true,
         Some("false") => false,
@@ -357,7 +358,7 @@ fn parse_decrypt_enabled(
             other
         ),
     };
-    Ok(agentsandbox_proxy::model::FeatureConfig { decrypt_enabled })
+    Ok(agentsandbox_proxy::FeatureConfig { decrypt_enabled })
 }
 
 /// ask 超时解析（纯函数——便于单测）：None → 默认 300_000。
@@ -376,7 +377,7 @@ fn parse_ask_timeout_ms(raw: Option<&str>) -> anyhow::Result<u64> {
 /// Parses the agent router config directory from AGENT_ROUTER_CONFIG_DIR
 /// env var (optional).
 ///
-/// Set (absolute path) → ProxyConfig.router_config_dir (custom config dir
+/// Set (absolute path) → set_inference_routes (custom config dir
 /// init at proxy_init); unset/empty → None (embedded default configs).
 /// Non-absolute value → Err (FATAL — consistent with CA path rules).
 /// Log carries no path content (security).

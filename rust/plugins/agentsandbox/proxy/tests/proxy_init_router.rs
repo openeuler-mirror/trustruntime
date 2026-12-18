@@ -10,52 +10,55 @@
  * See the Mulan PSL v2 for more details.
  */
 
-//! proxy_init 推理路由初始化测试（AR-005：ProxyConfig.router_config_dir）。
+//! proxy_init 推理路由初始化测试（AR-005：`set_inference_routes` 注入
+//! 推理库配置目录，`proxy_init`（无参）消费）。
 //!
 //! - 坏目录 → `Err(InferenceInit)`（发生于一次性 guard 之前——修正后可重调）；
 //! - `None` → 内嵌默认配置初始化（`init_default`）→ `is_initialized` +
-//!   facade `set_api_key` 本地分支全链（默认模型集 + 加密落状态目录）。
+//!   `set_api_key` 本地分支全链（默认模型集 + 加密落状态目录）。
 //!
 //! 一次性 guard 与全局状态进程级——单测试函数内顺序执行；状态目录经
-//! env `AGENT_ROUTER_STATE_DIR` 指向 tempdir 隔离。2026-12 职责拆分：
-//! proxy_init 只装配不绑定——本测试不再涉及端口资源。
+//! env `AGENT_ROUTER_STATE_DIR` 指向 tempdir 隔离。启动契约：先
+//! `bind_listener`（绑定存储，不依赖端口数据面）再 `proxy_init` 拉起
+//! serve（测试 runtime 内任务随测试结束丢弃）。
 
-use agentsandbox_proxy::facade::set_api_key;
-use agentsandbox_proxy::model::ProxyConfig;
-use agentsandbox_proxy::{proxy_init, ProxyInitError};
+use agentsandbox_proxy::{bind_listener, set_api_key, ListenSpec};
+use agentsandbox_proxy::{proxy_init, set_inference_routes, ProxyInitError};
 
 const ENCRYPTION_KEY: &str = "X43uDpE8Q/tC0NGIUY81vCS7CalCk405XxxQ/3hR/NQ=";
 
 #[tokio::test]
 async fn proxy_init_initializes_inference_router() {
     // 本地分支前提：UDS 远程模式关闭（本测试二进制内恒未设，防御性清除）。
-    std::env::remove_var(agentsandbox_proxy::inference_uds::ROUTE_ENV_VAR);
+    std::env::remove_var(agentsandbox_proxy::utils::inference_uds::ROUTE_ENV_VAR);
+
+    // 启动契约前置：bind_listener 先行绑定（pre-init 仅存储监听集）。
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_port = port.local_addr().unwrap().port();
+    drop(port);
+    let bound = bind_listener(ListenSpec::Fixed(vec![std::net::SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        listen_port,
+    )]))
+    .unwrap();
+    assert_eq!(bound.len(), 1);
 
     // ---- (a) 坏目录 → Err(InferenceInit)，guard 未消耗 ----
-    //（init 先于 guard——可重调。）
-    let bad = ProxyConfig {
-        inference_routes: vec![],
-        router_config_dir: Some("/nonexistent/agent/router/dir".to_string()),
-    };
-    assert!(matches!(
-        proxy_init(&bad),
-        Err(ProxyInitError::InferenceInit)
-    ));
+    //（init 先于 guard——可重调；LISTENERS 未被消费。）
+    set_inference_routes(vec![], Some("/nonexistent/agent/router/dir".to_string()));
+    assert!(matches!(proxy_init(), Err(ProxyInitError::InferenceInit)));
 
     // ---- (b) None → 内嵌默认配置初始化 → Ok + is_initialized ----
     std::env::set_var("CONFIG_ENCRYPTION_KEY", ENCRYPTION_KEY);
     let state = tempfile::tempdir().unwrap();
     std::env::set_var("AGENT_ROUTER_STATE_DIR", state.path());
-    let cfg = ProxyConfig {
-        inference_routes: vec![],
-        router_config_dir: None,
-    };
-    proxy_init(&cfg).unwrap();
+    set_inference_routes(vec![], None);
+    proxy_init().unwrap();
     assert!(agentsandbox_inference::is_initialized());
 
     // ---- (c) 一次性 guard：二次调用 → AlreadyInitialized ----
     assert!(matches!(
-        proxy_init(&cfg),
+        proxy_init(),
         Err(ProxyInitError::AlreadyInitialized)
     ));
 

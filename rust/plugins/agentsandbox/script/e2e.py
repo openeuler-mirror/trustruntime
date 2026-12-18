@@ -112,6 +112,21 @@ GATE_STEPS = [
         ["test", "-p", PKG, "--test", "bind_listener_scenario"],
         {},
     ),
+    (
+        "gate: bind_listener 契约（Fixed/Range/覆盖重绑）",
+        ["test", "-p", "agentsandbox-proxy", "--test", "bind_listener_contract"],
+        {},
+    ),
+    (
+        "gate: bind_listener 多端口数据面（bind→init 启动契约）",
+        ["test", "-p", "agentsandbox-proxy", "--test", "bind_listener_multiport_e2e"],
+        {},
+    ),
+    (
+        "gate: bind_listener 上游 env 交接（init 拉起 serve）",
+        ["test", "-p", "agentsandbox-proxy", "--test", "bind_listener_init_ctx_e2e"],
+        {},
+    ),
 ]
 FULL_STEPS = [
     ("full: 数据面（真 eBPF）", ["test", "-p", PKG, "--test", "data_plane"], {}),

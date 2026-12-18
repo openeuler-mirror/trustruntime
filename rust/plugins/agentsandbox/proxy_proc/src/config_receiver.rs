@@ -1,6 +1,6 @@
 use agentsandbox_config::ContainerId;
-use agentsandbox_proxy::facade::{remove_container_policy, set_container_ca, set_container_config};
-use agentsandbox_proxy::model::{CaCert, FilterConfig};
+use agentsandbox_proxy::{remove_filter_config, set_ca, set_filter_config};
+use agentsandbox_proxy::{CaCert, FilterConfig};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -64,7 +64,9 @@ pub struct ConfigReceiver {
 
 impl ConfigReceiver {
     pub fn new(socket_path: &str) -> Self {
-        Self { socket_path: socket_path.to_string() }
+        Self {
+            socket_path: socket_path.to_string(),
+        }
     }
 
     pub fn listen(&self) -> std::io::Result<()> {
@@ -73,7 +75,9 @@ impl ConfigReceiver {
         for stream in listener.incoming() {
             match stream {
                 Ok(mut stream) => {
-                    std::thread::spawn(move || { let _ = handle_connection(&mut stream); });
+                    std::thread::spawn(move || {
+                        let _ = handle_connection(&mut stream);
+                    });
                 }
                 Err(e) => eprintln!("[WARN] proxy_proc: accept error: {}", e),
             }
@@ -88,7 +92,12 @@ fn handle_connection(stream: &mut UnixStream) -> std::io::Result<()> {
     let msg: ManagementMessage = match serde_json::from_slice(&buf) {
         Ok(m) => m,
         Err(e) => {
-            send_response(stream, "error", &serde_json::json!({ "error": format!("parse: {}", e) }), "")?;
+            send_response(
+                stream,
+                "error",
+                &serde_json::json!({ "error": format!("parse: {}", e) }),
+                "",
+            )?;
             return Ok(());
         }
     };
@@ -120,11 +129,14 @@ fn handle_refresh_policy(msg: &ManagementMessage) -> ManagementResponse {
     };
     let policy_key = payload.policy_key.as_key();
     if let Some(ca) = CA_MATERIAL.get() {
-        if let Err(e) = set_container_ca(&policy_key, ca.clone()) {
-            eprintln!("[WARN] proxy_proc: set_container_ca failed for {}: {:?}", policy_key, e);
+        if let Err(e) = set_ca(&policy_key, ca.clone()) {
+            eprintln!(
+                "[WARN] proxy_proc: set_ca failed for {}: {:?}",
+                policy_key, e
+            );
         }
     }
-    match set_container_config(&policy_key, payload.filter_config) {
+    match set_filter_config(&policy_key, payload.filter_config) {
         Ok(()) => ManagementResponse {
             status: "ok".to_string(),
             detail: Some(serde_json::json!({ "policy_key": payload.policy_key })),
@@ -132,7 +144,7 @@ fn handle_refresh_policy(msg: &ManagementMessage) -> ManagementResponse {
         },
         Err(e) => ManagementResponse {
             status: "error".to_string(),
-            detail: Some(serde_json::json!({ "error": format!("set_container_config: {:?}", e) })),
+            detail: Some(serde_json::json!({ "error": format!("set_filter_config: {:?}", e) })),
             request_id: msg.request_id.clone(),
         },
     }
@@ -150,9 +162,12 @@ fn handle_remove_container(msg: &ManagementMessage) -> ManagementResponse {
         }
     };
     let policy_key = payload.policy_key.as_key();
-    match remove_container_policy(&policy_key) {
+    match remove_filter_config(&policy_key) {
         Ok(()) => {
-            eprintln!("[INFO] proxy_proc: removed container {}", payload.policy_key);
+            eprintln!(
+                "[INFO] proxy_proc: removed container {}",
+                payload.policy_key
+            );
             ManagementResponse {
                 status: "ok".to_string(),
                 detail: Some(serde_json::json!({ "policy_key": payload.policy_key })),
@@ -160,10 +175,15 @@ fn handle_remove_container(msg: &ManagementMessage) -> ManagementResponse {
             }
         }
         Err(e) => {
-            eprintln!("[WARN] proxy_proc: remove for {}: {:?}", payload.policy_key, e);
+            eprintln!(
+                "[WARN] proxy_proc: remove for {}: {:?}",
+                payload.policy_key, e
+            );
             ManagementResponse {
                 status: "ok".to_string(),
-                detail: Some(serde_json::json!({ "policy_key": payload.policy_key, "note": "already removed" })),
+                detail: Some(
+                    serde_json::json!({ "policy_key": payload.policy_key, "note": "already removed" }),
+                ),
                 request_id: msg.request_id.clone(),
             }
         }
@@ -190,7 +210,7 @@ fn handle_set_api_key(msg: &ManagementMessage) -> ManagementResponse {
         payload.action,
         payload.items.len()
     );
-    match agentsandbox_proxy::facade::set_api_key(payload) {
+    match agentsandbox_proxy::set_api_key(payload) {
         Ok(()) => ManagementResponse {
             status: "ok".to_string(),
             detail: None,
@@ -207,8 +227,17 @@ fn handle_set_api_key(msg: &ManagementMessage) -> ManagementResponse {
     }
 }
 
-fn send_response(stream: &mut UnixStream, status: &str, detail: &serde_json::Value, request_id: &str) -> std::io::Result<()> {
-    let resp = ManagementResponse { status: status.to_string(), detail: Some(detail.clone()), request_id: request_id.to_string() };
+fn send_response(
+    stream: &mut UnixStream,
+    status: &str,
+    detail: &serde_json::Value,
+    request_id: &str,
+) -> std::io::Result<()> {
+    let resp = ManagementResponse {
+        status: status.to_string(),
+        detail: Some(detail.clone()),
+        request_id: request_id.to_string(),
+    };
     let json = serde_json::to_string(&resp)?;
     stream.write_all(json.as_bytes())
 }

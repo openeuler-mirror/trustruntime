@@ -12,12 +12,12 @@
 
 //! ask 异步询问契约（2026-12，`default_policy=ask` 决议通道）。
 //!
-//! 集成方经 [`crate::facade::register_ask_handler`] 注册
+//! 集成方经 [`crate::config::global_config::register_ask_handler`] 注册
 //! [`ActionAskHandler`]；当求值落到 `default_policy=ask`（全部规则集
 //! 未命中）时，proxy 不立即决策，转而调用 handler 异步询问——集成方
 //! 可在 handler 内部发起异步操作（查询外部服务、人工审批等），确认后
 //! 返回最终动作。等待期间 proxy 保持 TCP 连接不关闭（流量保活），
-//! 等待上限为 [`crate::model::SystemConfig::ask_timeout_ms`]。
+//! 等待上限为 [`crate::config::global_config::SystemConfig::ask_timeout_ms`]。
 //!
 //! 失败语义（fail-closed）：
 //! - 未注册 handler / handler 任务失败（panic）→ deny（`ask_handler_missing`）；
@@ -27,7 +27,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::Protocol;
+use crate::config::global_config::Protocol;
 
 /// Tcp 层流量信息（连接四元组摘要——ask 询问请求的第一分组）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

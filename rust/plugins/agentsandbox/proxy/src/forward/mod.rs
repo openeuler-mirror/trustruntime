@@ -16,14 +16,18 @@
 //! - [`TargetConnector`]：目标 TLS 出站（单一 deadline 预算贯穿 DNS+TCP+TLS；
 //!   K9 三类错误语义；**ALPN 按连接传入**——与 MITM 侧协商协议一致，D5，
 //!   闭合存疑 Q5）；
+//! - [`connect_plain_tcp`]：明文 TCP 目标连接（K9 复用映射）；
+//! - [`resolve_identity`]：连接身份解析（resolver 回调，每连接一次）；
+//! - [`production_connector`]：连接器全局单例 + 测试注入缝；
 //! - [`relay_with_idle_timeout`]：Upgrade 隧道的双向字节透传（连接级空闲
 //!   超时 + 半关闭传播 + 写路径独立预算）——hyper `on_upgrade()` 原始流
 //!   的消费方。
 //!
 //! 历史：T5 交付的字节隧道模型（ForwardPipeline/RequestHead/
 //! read_request_head 手写 HTTP 解析）已随 hyper 服务模型接线退役——
-//! 逐请求求值由 server 模块的 hyper service 闭包承接（存疑 Q3 闭环）。
+//! 逐请求求值由 proto 层的 hyper service 闭包承接（存疑 Q3 闭环）。
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +35,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
-use crate::model::Reason;
+use crate::config::global_config::{self, Protocol};
+use crate::config::upstream_env::UpstreamEndpoint;
+use crate::response::Reason;
 
 /// 目标出站连接错误（K9 三类语义，映射审计 reason）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +93,7 @@ impl TargetConnector {
     /// 取（或按 ALPN 变体惰性构建并缓存）TlsConnector。
     fn connector_for(&self, alpn: &[String]) -> tokio_rustls::TlsConnector {
         let key: Vec<Vec<u8>> = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
-        let mut cache = crate::lock_util::recovered(self.connectors.lock(), "connector cache");
+        let mut cache = crate::utils::lock::recovered(self.connectors.lock(), "connector cache");
         if let Some((_, connector)) = cache.iter().find(|(k, _)| k == &key) {
             return connector.clone();
         }
@@ -131,7 +137,7 @@ impl TargetConnector {
     /// 阶段日志区分（upstream 语境）。
     pub async fn connect_via(
         &self,
-        upstream: &crate::model::UpstreamEndpoint,
+        upstream: &UpstreamEndpoint,
         host: &str,
         port: u16,
         sni: &str,
@@ -181,13 +187,163 @@ impl TargetConnector {
     }
 }
 
+/// 连接器覆盖（测试注入用——None 时回退生产单例）。
+static CONNECTOR_OVERRIDE: std::sync::RwLock<Option<Arc<TargetConnector>>> =
+    std::sync::RwLock::new(None);
+
+/// 设置连接器覆盖（测试注入用）。
+pub fn set_connector_override(connector: Option<Arc<TargetConnector>>) {
+    *crate::utils::lock::recovered(CONNECTOR_OVERRIDE.write(), "connector_override") = connector;
+}
+
+/// 生产连接器单例（覆盖优先——测试注入可见；系统信任锚 + 30s 超时）。
+pub fn production_connector() -> Arc<TargetConnector> {
+    if let Some(c) =
+        crate::utils::lock::recovered(CONNECTOR_OVERRIDE.read(), "connector_override").as_ref()
+    {
+        return c.clone();
+    }
+    static CONNECTOR: std::sync::OnceLock<Arc<TargetConnector>> = std::sync::OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            if let Err(e) = load_system_roots(&mut roots) {
+                crate::log_error!("forward", "system roots load failed: {e}");
+            }
+            Arc::new(TargetConnector::new(
+                Arc::new(roots),
+                Duration::from_secs(30),
+            ))
+        })
+        .clone()
+}
+
+/// 加载系统信任锚（platform certs；失败时返回错误由调用方告警）。
+fn load_system_roots(roots: &mut rustls::RootCertStore) -> Result<(), String> {
+    let certs = rustls_native_roots(roots)?;
+    let _ = certs;
+    Ok(())
+}
+
+/// 平台根证书加载（UNIX 标准路径；无三方依赖的最小实现）。
+fn rustls_native_roots(roots: &mut rustls::RootCertStore) -> Result<usize, String> {
+    use std::io::Read as _;
+    let mut count = 0usize;
+    for path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+    ] {
+        let Ok(mut file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(&buf)).flatten() {
+            if roots.add(cert).is_ok() {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            return Ok(count);
+        }
+    }
+    Err("no system root store found".to_string())
+}
+
+/// 连接身份解析（策略获取回调：source/target/protocol/ctx → 策略 key +
+/// 流量信息；**每连接一次**，结果连接级缓存）。
+///
+/// 未注册回调 / 返回 None / key 空串 → 未解析占位
+/// （key `"-"`、binary_path None）——fail-closed 由下游查表
+/// miss 承接：配置 503 / TLS CA 缺失拒握手 / binary_not_found。
+/// `ctx`（注册期上下文）每次回调透传给 resolver（proxy 不解析）。
+pub fn resolve_identity(peer: SocketAddr, local: SocketAddr) -> (String, Option<String>) {
+    let registry = global_config::production_components().0;
+    let Some((resolver, ctx)) = registry.identity_resolver() else {
+        crate::log_warn!(
+            "server",
+            "identity resolve: no resolver registered (peer={peer}, local={local}, proto=tcp)"
+        );
+        return (crate::response::group_id_stub(), None);
+    };
+    let out = resolver(peer, local, Protocol::Tcp, ctx.as_deref());
+    let resolved = match out {
+        Some(out) if !out.key.is_empty() => {
+            let binary_path = out
+                .flow_info
+                .iter()
+                .find_map(global_config::FlowInfoType::binary_path)
+                .filter(|p| !p.is_empty());
+            (out.key, binary_path)
+        }
+        _ => (crate::response::group_id_stub(), None),
+    };
+    crate::log_debug!(
+        "server",
+        "identity resolve: peer={peer} local={local} proto=tcp -> policy_key={} binary={:?}",
+        resolved.0,
+        resolved.1
+    );
+    resolved
+}
+
+/// 明文 TCP 目标连接（单一 deadline 预算；DNS 解析内建于
+/// `TcpStream::connect`——域名在此解析）。
+///
+/// 失败路径 warn 级原始错误观测（对齐本模块 TLS 路径双层日志）：
+/// deadline 超时/连接失败在 [`map_plain_connect_error`] 归类前先落日志
+/// ——DNS 解析失败（getaddrinfo 错误串）与网络不可达等被兜底归
+/// TargetTls 的根因由此保留。
+pub async fn connect_plain_tcp(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, TargetConnectError> {
+    match tokio::time::timeout(timeout, TcpStream::connect((host, port))).await {
+        Err(_) => {
+            crate::log_warn!(
+                "server",
+                "plain target connect deadline exceeded: host={host} port={port}"
+            );
+            Err(TargetConnectError::Timeout)
+        }
+        Ok(Err(e)) => {
+            crate::log_warn!(
+                "server",
+                "plain target connect failed: host={host} port={port} err={e}"
+            );
+            Err(map_plain_connect_error(e))
+        }
+        Ok(Ok(tcp)) => {
+            let _ = tcp.set_nodelay(true);
+            crate::log_debug!("server", "plain target connected: host={host} port={port}");
+            Ok(tcp)
+        }
+    }
+}
+
+/// 明文 TCP 连接错误映射（K9 复用：拒绝/超时精确归类；TargetTls 变体
+/// 在明文语境为「目标侧连接失败」兜底——审计 reason 枚举不变）。
+fn map_plain_connect_error(e: std::io::Error) -> TargetConnectError {
+    match e.kind() {
+        std::io::ErrorKind::ConnectionRefused => TargetConnectError::Refused,
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            TargetConnectError::Timeout
+        }
+        _ => TargetConnectError::TargetTls,
+    }
+}
+
 /// 经上游代理建立明文隧道（TCP 连上游 → CONNECT 握手；隧道即出站流，
 /// 明文 HTTP origin-form 直传——DNS 由上游解析）。
 ///
 /// 错误映射同 [`TargetConnector::connect_via`]（K9 三类）。供
-/// `server` 明文路径与 Upgrade 明文路径共用。
+/// proto 明文路径与 Upgrade 明文路径共用。
 pub async fn connect_upstream_plain(
-    upstream: &crate::model::UpstreamEndpoint,
+    upstream: &UpstreamEndpoint,
     host: &str,
     port: u16,
     timeout: Duration,
@@ -308,7 +464,10 @@ async fn connect_handshake(
             .nth(1)
             .is_some_and(|code| code.starts_with('2'));
     if ok {
-        crate::log_debug!("forward", "upstream tunnel established: target={host}:{port}");
+        crate::log_debug!(
+            "forward",
+            "upstream tunnel established: target={host}:{port}"
+        );
         Ok(tcp)
     } else {
         crate::log_warn!(
@@ -386,7 +545,8 @@ async fn pump<R, W>(
         // 读：连接级空闲 deadline（武装后不可延长——到期 Elapsed 重查活动
         // 时钟：对向推进过 → 重新武装；未推进 → 真空闲拆除）。
         let n = loop {
-            let deadline = *crate::lock_util::recovered(last_activity.lock(), "activity clock") + idle;
+            let deadline =
+                *crate::utils::lock::recovered(last_activity.lock(), "activity clock") + idle;
             match tokio::time::timeout_at(deadline, r.read(&mut buf)).await {
                 Ok(Ok(n)) => break n,
                 Ok(Err(e)) => {
@@ -394,7 +554,8 @@ async fn pump<R, W>(
                     return;
                 }
                 Err(_elapsed) => {
-                    let latest = *crate::lock_util::recovered(last_activity.lock(), "activity clock");
+                    let latest =
+                        *crate::utils::lock::recovered(last_activity.lock(), "activity clock");
                     if latest + idle <= tokio::time::Instant::now() {
                         crate::log_info!("forward", "tunnel idle timeout (connection-level)");
                         return; // 连接级空闲（双向均无活动超过 idle）。
@@ -416,7 +577,8 @@ async fn pump<R, W>(
                 return;
             }
         }
-        *crate::lock_util::recovered(last_activity.lock(), "activity clock") = tokio::time::Instant::now();
+        *crate::utils::lock::recovered(last_activity.lock(), "activity clock") =
+            tokio::time::Instant::now();
     }
 }
 
@@ -427,7 +589,7 @@ mod tests {
     // K9 错误映射：reason 常量对齐审计枚举。
     #[test]
     fn target_connect_error_reasons() {
-        let _serial = crate::logging::testing::serial_guard();
+        let _serial = crate::response::debug::testing::serial_guard();
 
         assert_eq!(
             TargetConnectError::TargetTls.reason(),
@@ -580,22 +742,21 @@ mod tests {
         (port, rx)
     }
 
-    fn upstream_at(port: u16) -> crate::model::UpstreamEndpoint {
-        crate::model::UpstreamEndpoint {
+    fn upstream_at(port: u16) -> UpstreamEndpoint {
+        UpstreamEndpoint {
             host: "127.0.0.1".to_string(),
             port,
         }
     }
 
     // 上游隧道：CONNECT 200 → 隧道可用（透明回显）+ CONNECT 请求头格式。
-    //（串行锁跨 await：current-thread 运行时单测试任务，安全——同 server
+    //（串行锁跨 await：current-thread 运行时单测试任务，安全——同 proto
     // 测试先例。）
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn upstream_plain_tunnel_success() {
-        let _serial = crate::logging::testing::serial_guard();
-        let (port, rx) =
-            spawn_fake_upstream(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
+        let _serial = crate::response::debug::testing::serial_guard();
+        let (port, rx) = spawn_fake_upstream(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
         let mut tunnel = connect_upstream_plain(
             &upstream_at(port),
             "test.example.com",
@@ -622,7 +783,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn upstream_connect_rejected() {
-        let _serial = crate::logging::testing::serial_guard();
+        let _serial = crate::response::debug::testing::serial_guard();
         let (port, _rx) = spawn_fake_upstream(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
         let err = connect_upstream_plain(
             &upstream_at(port),
@@ -639,7 +800,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn upstream_connect_malformed_response() {
-        let _serial = crate::logging::testing::serial_guard();
+        let _serial = crate::response::debug::testing::serial_guard();
         let (port, _rx) = spawn_fake_upstream(b"garbage-not-http\r\n\r\n").await;
         let err = connect_upstream_plain(
             &upstream_at(port),
@@ -656,7 +817,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn upstream_connect_eof_before_response() {
-        let _serial = crate::logging::testing::serial_guard();
+        let _serial = crate::response::debug::testing::serial_guard();
         let (port, _rx) = spawn_fake_upstream(b"").await;
         let err = connect_upstream_plain(
             &upstream_at(port),
@@ -673,7 +834,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn upstream_tcp_refused() {
-        let _serial = crate::logging::testing::serial_guard();
+        let _serial = crate::response::debug::testing::serial_guard();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -686,5 +847,65 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, TargetConnectError::Refused);
+    }
+
+    // ===== 明文 TCP 目标连接（自 server 迁移）=====
+
+    // 明文目标连接观测：TCP 失败原始错误落日志（warn）+ K9 精确归类
+    //（refused）——兜底归类前的根因保留（2026-10-19 观测补齐）。
+    //（串行锁跨 await：current-thread 运行时单测试任务持有，其余持锁
+    // 测试均为同步形态——无同线程重入，安全。）
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn plain_connect_failure_logged_and_classified() {
+        let _serial = crate::response::debug::testing::serial_guard();
+        let capture = crate::response::debug::testing::install_capture();
+
+        // 绑定后立即释放 → 端口无监听 → ECONNREFUSED。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let err = connect_plain_tcp("127.0.0.1", port, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err, TargetConnectError::Refused);
+
+        // 原始错误日志（server 子系统 warn 级，含 host/port 与 err 串）。
+        let logged = capture.events().into_iter().any(|e| {
+            e.subsystem == "server"
+                && e.level == crate::response::audit::LogLevel::Warn
+                && e.message.contains("plain target connect failed")
+                && e.message.contains("port=")
+        });
+        assert!(logged, "raw plain connect failure must be observed");
+    }
+
+    // 明文目标连接观测：成功路径 debug 级连接日志 + 流可用。
+    //（串行锁跨 await：同上——current-thread 运行时，安全。）
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn plain_connect_success_logged() {
+        let _serial = crate::response::debug::testing::serial_guard();
+        let capture = crate::response::debug::testing::install_capture();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let tcp = connect_plain_tcp("127.0.0.1", port, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            tcp.peer_addr().unwrap().port(),
+            port,
+            "connected to the fake target port"
+        );
+
+        let logged = capture.events().into_iter().any(|e| {
+            e.subsystem == "server"
+                && e.level == crate::response::audit::LogLevel::Debug
+                && e.message.contains("plain target connected")
+        });
+        assert!(logged, "plain connect success must be observed (debug)");
     }
 }

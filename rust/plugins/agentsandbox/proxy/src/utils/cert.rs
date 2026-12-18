@@ -20,10 +20,27 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rcgen::{Certificate, CertificateParams, KeyPair};
-use thiserror::Error;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use thiserror::Error;
 
-use crate::error::CaError;
+/// CA 注入错误（K1）。
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CaError {
+    /// CA 格式非法（非合法 PEM/X.509/PKCS#8），fail-closed。
+    #[error("ca_invalid")]
+    Invalid,
+}
+
+/// 容器 CA 材料（[`crate::config::global_config::set_container_ca`] 入参；
+/// 双 PEM 结构体）。
+#[derive(Debug, Clone)]
+pub struct CaCert {
+    /// PEM 编码 X.509 CA 证书。
+    pub cert_pem: Vec<u8>,
+    /// PEM 编码 PKCS#8 私钥。
+    pub key_pem: Vec<u8>,
+}
 
 /// 签发失败错误（审计 reason 映射 cert_error；与注入期的 CaError::Invalid=ca_invalid、
 /// 缺失期 CaError 缺省=ca_error 区分，SR §2.3.1 reason 枚举三分）。
@@ -154,8 +171,7 @@ impl CertIssuer {
             return Err(CertError);
         }
         let leaf_key = KeyPair::generate().map_err(|_| CertError)?;
-        let mut params =
-            CertificateParams::new(vec![domain.to_string()]).map_err(|_| CertError)?;
+        let mut params = CertificateParams::new(vec![domain.to_string()]).map_err(|_| CertError)?;
         params.distinguished_name = rcgen::DistinguishedName::new();
         let leaf = params
             .signed_by(&leaf_key, &self.ca.cert, &self.ca.key)
@@ -195,7 +211,7 @@ impl CertCache {
 
     /// 查询缓存并刷新 LRU 顺序；命中返回证书快照。
     pub fn get(&self, domain: &str) -> Option<Arc<IssuedCert>> {
-        let mut guard = crate::lock_util::recovered(self.inner.lock(), "cert cache");
+        let mut guard = crate::utils::lock::recovered(self.inner.lock(), "cert cache");
         if let Some(hit) = guard.map.get(domain).cloned() {
             if let Some(pos) = guard.order.iter().position(|d| d == domain) {
                 let d = guard.order.remove(pos);
@@ -209,7 +225,7 @@ impl CertCache {
 
     /// 插入缓存（超出容量淘汰最旧）。
     pub fn put(&self, domain: &str, cert: Arc<IssuedCert>) {
-        let mut guard = crate::lock_util::recovered(self.inner.lock(), "cert cache");
+        let mut guard = crate::utils::lock::recovered(self.inner.lock(), "cert cache");
         if guard.map.contains_key(domain) {
             if let Some(pos) = guard.order.iter().position(|d| d == domain) {
                 guard.order.remove(pos);
@@ -225,14 +241,16 @@ impl CertCache {
 
     /// 清空缓存（CA 覆盖注入时，契约 K1 语义）。
     pub fn clear(&self) {
-        let mut guard = crate::lock_util::recovered(self.inner.lock(), "cert cache");
+        let mut guard = crate::utils::lock::recovered(self.inner.lock(), "cert cache");
         guard.map.clear();
         guard.order.clear();
     }
 
     /// 当前缓存条目数（观测用）。
     pub fn len(&self) -> usize {
-        crate::lock_util::recovered(self.inner.lock(), "cert cache").map.len()
+        crate::utils::lock::recovered(self.inner.lock(), "cert cache")
+            .map
+            .len()
     }
 
     /// 缓存是否为空。
@@ -270,7 +288,7 @@ impl CertService {
 
     /// 注入/覆盖 CA（重复注入覆盖并清空缓存，契约 K1）。
     pub fn set_ca(&self, ca: ParsedCa) {
-        let mut inner = crate::lock_util::recovered(self.inner.lock(), "cert service");
+        let mut inner = crate::utils::lock::recovered(self.inner.lock(), "cert service");
         inner.issuer = Some(Arc::new(CertIssuer::new(ca)));
         inner.ca_generation += 1;
         self.cache.clear();
@@ -278,7 +296,9 @@ impl CertService {
 
     /// CA 是否已注入（未注入时全量 fail-closed 的前置判断，设计 4.2.2）。
     pub fn has_ca(&self) -> bool {
-        crate::lock_util::recovered(self.inner.lock(), "cert service").issuer.is_some()
+        crate::utils::lock::recovered(self.inner.lock(), "cert service")
+            .issuer
+            .is_some()
     }
 
     /// 取域名证书：缓存命中直接复用；未命中锁外签发，回填前校验 CA 代次
@@ -288,7 +308,7 @@ impl CertService {
             return Ok(hit);
         }
         let (issuer, generation) = {
-            let inner = crate::lock_util::recovered(self.inner.lock(), "cert service");
+            let inner = crate::utils::lock::recovered(self.inner.lock(), "cert service");
             match &inner.issuer {
                 Some(issuer) => (issuer.clone(), inner.ca_generation),
                 // CA 未注入：ca_error 语义（全量 fail-closed 前置判断在此返回）。
@@ -297,7 +317,7 @@ impl CertService {
         };
         let cert = Arc::new(issuer.issue(domain)?);
         {
-            let inner = crate::lock_util::recovered(self.inner.lock(), "cert service");
+            let inner = crate::utils::lock::recovered(self.inner.lock(), "cert service");
             if inner.ca_generation == generation {
                 self.cache.put(domain, cert.clone());
             }
@@ -318,7 +338,7 @@ impl CertService {
 /// 按 policy_key 键控的证书服务持有器：每 key 独立 `CertService`（独立 LRU 缓存
 /// 与 CA 代次——同 key 覆盖时仅影响该 key 的缓存，key 间互不干扰）。
 ///
-/// MITM 侧按连接所属 policy_key 的 `CertService` 动态供证（[`crate::mitm`]）。
+/// MITM 侧按连接所属 policy_key 的 `CertService` 动态供证（[`crate::proto::tls`]）。
 pub struct ContainerCertServices {
     services: std::sync::RwLock<HashMap<String, Arc<CertService>>>,
 }
@@ -337,12 +357,12 @@ impl ContainerCertServices {
         }
     }
 
-    /// 设置容器 CA（校验经注入 validator 由 facade 完成；此处解析并
+    /// 设置容器 CA（校验经注入 validator 由 global_config 完成；此处解析并
     /// 建/更新该容器的 `CertService`——解析失败即 `CaError::Invalid`）。
-    pub fn set_ca(&self, policy_key: &str, ca: &crate::model::CaCert) -> Result<(), CaError> {
+    pub fn set_ca(&self, policy_key: &str, ca: &CaCert) -> Result<(), CaError> {
         let parsed = parse_ca(&ca.cert_pem, &ca.key_pem)?;
         let mut services =
-            crate::lock_util::recovered(self.services.write(), "container cert services");
+            crate::utils::lock::recovered(self.services.write(), "container cert services");
         // 已有服务：set_ca 覆盖（清该容器缓存）；无：新建。
         match services.get(policy_key) {
             Some(existing) => existing.set_ca(parsed),
@@ -357,7 +377,8 @@ impl ContainerCertServices {
 
     /// 取容器证书服务（未设置 CA 的容器返回 None——调用方 fail-closed）。
     pub fn service_for(&self, policy_key: &str) -> Option<Arc<CertService>> {
-        let services = crate::lock_util::recovered(self.services.read(), "container cert services");
+        let services =
+            crate::utils::lock::recovered(self.services.read(), "container cert services");
         services.get(policy_key).cloned()
     }
 }
@@ -365,14 +386,12 @@ impl ContainerCertServices {
 #[cfg(test)]
 mod container_tests {
     use super::*;
-    use crate::model::CaCert;
 
     fn ca_material() -> CaCert {
         let key = KeyPair::generate().unwrap();
         let mut dn = rcgen::DistinguishedName::new();
         dn.push(rcgen::DnType::CommonName, "Container Holder Test CA");
-        let mut params =
-            CertificateParams::new(vec!["holder-ca.local".to_string()]).unwrap();
+        let mut params = CertificateParams::new(vec!["holder-ca.local".to_string()]).unwrap();
         params.distinguished_name = dn;
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let cert = params.self_signed(&key).unwrap();
@@ -422,8 +441,7 @@ mod tests {
         let ca_key = KeyPair::generate().unwrap();
         let mut dn = rcgen::DistinguishedName::new();
         dn.push(rcgen::DnType::CommonName, "AgentSandbox Test CA");
-        let mut params =
-            CertificateParams::new(vec!["test-ca.local".to_string()]).unwrap();
+        let mut params = CertificateParams::new(vec!["test-ca.local".to_string()]).unwrap();
         params.distinguished_name = dn;
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let cert = params.self_signed(&ca_key).unwrap();
@@ -572,9 +590,7 @@ mod tests {
         cert.extensions()
             .iter()
             .find_map(|e| match e.parsed_extension() {
-                x509_parser::extensions::ParsedExtension::SubjectAlternativeName(san) => {
-                    Some(san)
-                }
+                x509_parser::extensions::ParsedExtension::SubjectAlternativeName(san) => Some(san),
                 _ => None,
             })
             .map(|san| {

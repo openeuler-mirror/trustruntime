@@ -13,17 +13,19 @@
 //! lib 门面契约测试（容器端点模型：TC1/TC2/TC3/TC5/TC9 重构版 +
 //! proxy_init 校验）。
 
+use agentsandbox_proxy::FlowInfoType;
 use std::sync::{Arc, Mutex};
 
-use agentsandbox_proxy::error::{CaError, ConfigError};
-use agentsandbox_proxy::facade::testing::{self, InstalledRuntime};
-use agentsandbox_proxy::facade::RuntimeRegistry;
-use agentsandbox_proxy::logging::{LogEvent, LogSink, LogSinkError};
-    use agentsandbox_proxy::model::{
+use agentsandbox_proxy::config::global_config::testing::{self, InstalledRuntime};
+use agentsandbox_proxy::config::global_config::ConfigError;
+use agentsandbox_proxy::config::global_config::RuntimeRegistry;
+use agentsandbox_proxy::response::{LogEvent, LogHandler, LogHandlerError};
+use agentsandbox_proxy::utils::cert::CaError;
+use agentsandbox_proxy::PolicyKeyResolver;
+use agentsandbox_proxy::{
     CaCert, FilterConfig, HostRule, HostType, InferenceRoute, Policy, RuleAction, RuleSet,
     TargetRule,
 };
-use agentsandbox_proxy::registry::Resolver;
 
 /// fake 记录的委托调用（入参摘要）。
 #[derive(Debug, Clone, PartialEq)]
@@ -42,7 +44,7 @@ struct FakeRegistry {
     calls: Mutex<Vec<Call>>,
     config: Mutex<Option<(String, FilterConfig)>>,
     ca: Mutex<Option<String>>,
-    system_config: Mutex<Option<agentsandbox_proxy::model::SystemConfig>>,
+    system_config: Mutex<Option<agentsandbox_proxy::SystemConfig>>,
 }
 
 impl FakeRegistry {
@@ -61,11 +63,7 @@ impl FakeRegistry {
 }
 
 impl RuntimeRegistry for FakeRegistry {
-    fn set_container_config(
-        &self,
-        policy_key: &str,
-        fc: FilterConfig,
-    ) -> Result<(), ConfigError> {
+    fn set_filter_config(&self, policy_key: &str, fc: FilterConfig) -> Result<(), ConfigError> {
         self.calls
             .lock()
             .unwrap()
@@ -74,7 +72,7 @@ impl RuntimeRegistry for FakeRegistry {
         Ok(())
     }
 
-    fn remove_container_policy(&self, policy_key: &str) -> Result<(), ConfigError> {
+    fn remove_filter_config(&self, policy_key: &str) -> Result<(), ConfigError> {
         self.calls
             .lock()
             .unwrap()
@@ -86,7 +84,7 @@ impl RuntimeRegistry for FakeRegistry {
         }
     }
 
-    fn set_container_ca(&self, policy_key: &str, _ca: CaCert) -> Result<(), CaError> {
+    fn set_ca(&self, policy_key: &str, _ca: CaCert) -> Result<(), CaError> {
         self.calls
             .lock()
             .unwrap()
@@ -95,18 +93,22 @@ impl RuntimeRegistry for FakeRegistry {
         Ok(())
     }
 
-    fn register_identity_resolver(&self, _resolver: Resolver) {
+    fn register_identity_resolver(
+        &self,
+        _resolver: PolicyKeyResolver,
+        _ctx: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) {
         self.calls
             .lock()
             .unwrap()
             .push(Call::RegisterIdentityResolver);
     }
 
-    fn register_log_sink(&self, _sink: LogSink) {
+    fn register_log_handler(&self, _sink: LogHandler) {
         self.calls.lock().unwrap().push(Call::RegisterLogSink);
     }
 
-    fn set_system_config(&self, config: agentsandbox_proxy::model::SystemConfig) {
+    fn set_system_config(&self, config: agentsandbox_proxy::SystemConfig) {
         self.calls.lock().unwrap().push(Call::SetSystemConfig);
         *self.system_config.lock().unwrap() = Some(config);
     }
@@ -163,15 +165,15 @@ fn invalid_fc() -> FilterConfig {
     }
 }
 
-fn noop_sink() -> LogSink {
-    Arc::new(|_event: &LogEvent| Ok::<(), LogSinkError>(()))
+fn noop_sink() -> LogHandler {
+    Arc::new(|_event: &LogEvent| Ok::<(), LogHandlerError>(()))
 }
 
-fn noop_resolver() -> Resolver {
-    Arc::new(|_src, _dst, _proto| {
-        Some(agentsandbox_proxy::model::ResolverOutput {
-            policy_key: "c-001".to_string(),
-            binary_path: "/usr/bin/python3".to_string(),
+fn noop_resolver() -> PolicyKeyResolver {
+    Arc::new(|_src, _dst, _proto, _ctx| {
+        Some(agentsandbox_proxy::ResolverOutput {
+            key: "c-001".to_string(),
+            flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/python3".to_string())],
         })
     })
 }
@@ -183,17 +185,17 @@ fn ca() -> CaCert {
     }
 }
 
-// TC1（重构版）：完整初始化序列——set_container_config → set_container_ca
-// → register_log_sink → register_identity_resolver，fake 收到对应委托。
+// TC1（重构版）：完整初始化序列——set_filter_config → set_ca
+// → register_log_handler → register_identity_resolver，fake 收到对应委托。
 #[test]
 fn tc1_container_api_delegation() {
     let fake = FakeRegistry::new();
     let _rt: InstalledRuntime = testing::install(fake.clone());
 
-    agentsandbox_proxy::set_container_config("c-001", valid_fc("api.example.com")).unwrap();
-    agentsandbox_proxy::set_container_ca("c-001", ca()).unwrap();
-    agentsandbox_proxy::register_log_sink(noop_sink());
-    agentsandbox_proxy::register_identity_resolver(noop_resolver());
+    agentsandbox_proxy::set_filter_config("c-001", valid_fc("api.example.com")).unwrap();
+    agentsandbox_proxy::set_ca("c-001", ca()).unwrap();
+    agentsandbox_proxy::register_log_handler(noop_sink());
+    agentsandbox_proxy::register_identity_resolver(noop_resolver(), None);
 
     assert_eq!(
         fake.calls(),
@@ -217,12 +219,12 @@ fn tc2_facade_parameter_validation() {
 
     // policy_key 空串 → Format。
     assert_eq!(
-        agentsandbox_proxy::set_container_config("", valid_fc("a.com")),
+        agentsandbox_proxy::set_filter_config("", valid_fc("a.com")),
         Err(ConfigError::Format)
     );
     // K10 结构非法 → Format（门面拦截）。
     assert_eq!(
-        agentsandbox_proxy::set_container_config("c-001", invalid_fc()),
+        agentsandbox_proxy::set_filter_config("c-001", invalid_fc()),
         Err(ConfigError::Format)
     );
     // 委托未发生。
@@ -238,7 +240,7 @@ fn tc3_set_invalid_structure_keeps_old() {
     let _rt = testing::install(fake.clone());
 
     assert_eq!(
-        agentsandbox_proxy::set_container_config("c-002", invalid_fc()),
+        agentsandbox_proxy::set_filter_config("c-002", invalid_fc()),
         Err(ConfigError::Format)
     );
     // 委托未发生（无 SetConfig 调用）。
@@ -246,10 +248,7 @@ fn tc3_set_invalid_structure_keeps_old() {
     // 旧配置保持。
     let (container, fc) = fake.config.lock().unwrap().clone().unwrap();
     assert_eq!(container, "c-001");
-    assert_eq!(
-        fc.rule_list[0].host.context.as_deref(),
-        Some("old.com")
-    );
+    assert_eq!(fc.rule_list[0].host.context.as_deref(), Some("old.com"));
 }
 
 // TC5（重构版）：remove 无该容器配置 → Err(NotFound)。
@@ -259,14 +258,14 @@ fn tc5_remove_missing_container_policy() {
     let _rt = testing::install(fake.clone());
 
     assert_eq!(
-        agentsandbox_proxy::remove_container_policy("c-none"),
+        agentsandbox_proxy::remove_filter_config("c-none"),
         Err(ConfigError::NotFound)
     );
     // 已注册容器 remove 成功。
-    agentsandbox_proxy::set_container_config("c-001", valid_fc("a.com")).unwrap();
-    assert!(agentsandbox_proxy::remove_container_policy("c-001").is_ok());
+    agentsandbox_proxy::set_filter_config("c-001", valid_fc("a.com")).unwrap();
+    assert!(agentsandbox_proxy::remove_filter_config("c-001").is_ok());
     assert_eq!(
-        agentsandbox_proxy::remove_container_policy("c-001"),
+        agentsandbox_proxy::remove_filter_config("c-001"),
         Err(ConfigError::NotFound)
     );
 }
@@ -277,41 +276,40 @@ fn tc5_remove_missing_container_policy() {
 fn tc9_lazy_initialization() {
     let _rt = testing::clear();
     // 首次调用：惰性初始化（生产 Registry）+ 委托成功。
-    assert!(agentsandbox_proxy::set_container_config("c-001", valid_fc("a.com")).is_ok());
-    assert!(agentsandbox_proxy::remove_container_policy("c-001").is_ok());
+    assert!(agentsandbox_proxy::set_filter_config("c-001", valid_fc("a.com")).is_ok());
+    assert!(agentsandbox_proxy::remove_filter_config("c-001").is_ok());
     assert_eq!(
-        agentsandbox_proxy::remove_container_policy("c-001"),
+        agentsandbox_proxy::remove_filter_config("c-001"),
         Err(ConfigError::NotFound)
     );
 }
 
-// proxy_init 契约：参数校验（推理路由条目 host/url 空 → InvalidEndpoint；
-// 端口校验随绑定职能移交 bind_listener——见 bind_listener 契约测试）。
-//（真实绑定路径归 e2e——本测试仅校验前置校验，避免端口资源依赖。）
-#[tokio::test]
-async fn proxy_init_validates_inference_routes() {
-    use agentsandbox_proxy::model::ProxyConfig;
-
-    let cfg = |routes: Vec<InferenceRoute>| ProxyConfig {
-        inference_routes: routes,
-        // 校验失败用例不触达推理初始化（校验先于 init——None 亦可）。
-        router_config_dir: None,
-    };
+// set_inference_routes 契约（2026-12 职责拆分后承接路由条目校验）：
+// host/url 空条目过滤丢弃（防静默失效），合法条目完整保留。
+#[test]
+fn set_inference_routes_filters_invalid_entries() {
     let route = |host: &str, url: &str| InferenceRoute {
         host: host.to_string(),
         url: url.to_string(),
     };
 
-    // 推理路由条目 host 空。
-    assert!(matches!(
-        agentsandbox_proxy::proxy_init(&cfg(vec![route("", "/v1/chat")])),
-        Err(agentsandbox_proxy::ProxyInitError::InvalidEndpoint)
-    ));
-    // 推理路由条目 url 空。
-    assert!(matches!(
-        agentsandbox_proxy::proxy_init(&cfg(vec![route("api.example.com", "")])),
-        Err(agentsandbox_proxy::ProxyInitError::InvalidEndpoint)
-    ));
+    // 空 host / 空 url 条目被丢弃；合法条目保留。
+    agentsandbox_proxy::set_inference_routes(
+        vec![
+            route("", "/v1/chat"),
+            route("api.example.com", ""),
+            route("api.example.com", "/v1/chat"),
+        ],
+        None,
+    );
+    let stored = agentsandbox_proxy::config::global_config::production_inference_routes();
+    assert_eq!(
+        stored,
+        vec![route("api.example.com", "/v1/chat")],
+        "空 host/url 条目须被过滤"
+    );
+    // 清理（进程级全局态——不影响后续测试的前提是无其他路由消费者）。
+    agentsandbox_proxy::set_inference_routes(vec![], None);
 }
 
 // TC10（2026-12）：set_system_config / register_ask_handler 门面委托。
@@ -321,8 +319,8 @@ fn tc10_system_config_and_ask_handler_delegation() {
     let _rt: InstalledRuntime = testing::install(fake.clone());
 
     // set_system_config：无校验（infallible）直通委托 + 状态落 fake。
-    agentsandbox_proxy::set_system_config(agentsandbox_proxy::model::SystemConfig {
-        feature_config: agentsandbox_proxy::model::FeatureConfig {
+    agentsandbox_proxy::set_system_config(agentsandbox_proxy::SystemConfig {
+        feature_config: agentsandbox_proxy::FeatureConfig {
             decrypt_enabled: false,
         },
         ask_timeout_ms: 42_000,

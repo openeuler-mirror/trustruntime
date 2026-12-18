@@ -14,22 +14,23 @@
 //! 全链路验证）。
 //!
 //! 与 `inference_route_e2e.rs`（fake router 注入）互补：本文件**不注入
-//! router**——`ServeContext::new` 的默认装配在 crate `init` 后应取
+//! router**——production 单例的默认装配在 crate `init` 后应取
 //! AgentRouter（真实裁决）。全链真实 TLS + 本地 echo 目标回显
 //! method/path/authorization/body，验证 proxy 应用修改后的最终形态。
 //! filter 配置为 deny-all——命中推理路由即旁通过滤引擎（旁通证明）。
 //!
 //! 全局状态 + 环境变量进程级——单测试函数内顺序执行。
 
+use agentsandbox_proxy::FlowInfoType;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agentsandbox_inference::{init, ApiKeyAction, ApiKeyItem, ApiKeyRequest};
-use agentsandbox_proxy::cert::ContainerCertServices;
-use agentsandbox_proxy::logging::{self, LogKind};
-use agentsandbox_proxy::model::{Action, CaCert, FilterConfig, InferenceRoute, Policy, Reason};
-use agentsandbox_proxy::registry::Registry;
-use agentsandbox_proxy::server::{serve, ServeContext};
+use agentsandbox_proxy::config::global_config::Registry;
+use agentsandbox_proxy::init::serve;
+use agentsandbox_proxy::response::{self, LogKind};
+use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::{Action, CaCert, FilterConfig, InferenceRoute, Policy, Reason};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -111,8 +112,8 @@ fn client_roots() -> rustls::RootCertStore {
 
 fn target_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -211,14 +212,17 @@ async fn read_one_request(
 /// 装配推理路由 serve（真实默认 router——不注入；deny-all filter 证明旁通）。
 async fn spawn_proxy(routes: Vec<InferenceRoute>, target_port: u16) -> u16 {
     let registry = Arc::new(Registry::new());
-    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
-        Some(agentsandbox_proxy::model::ResolverOutput {
-            policy_key: "c-test".to_string(),
-            binary_path: "/usr/bin/infer-bin".to_string(),
-        })
-    }));
+    registry.register_identity_resolver(
+        Arc::new(|_src, _dst, _proto, _ctx| {
+            Some(agentsandbox_proxy::ResolverOutput {
+                key: "c-test".to_string(),
+                flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/infer-bin".to_string())],
+            })
+        }),
+        None,
+    );
     registry
-        .set_container_config(
+        .set_filter_config(
             "c-test",
             FilterConfig {
                 default_policy: Policy::Deny,
@@ -243,11 +247,19 @@ async fn spawn_proxy(routes: Vec<InferenceRoute>, target_port: u16) -> u16 {
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.inference_routes = routes;
-    ctx.target_port_override = Some(target_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    // 全局运行态注入（serve 经 production_* 单例取用）。
+    agentsandbox_proxy::config::global_config::set_components_override(Some((
+        registry,
+        cert_services,
+    )));
+    agentsandbox_proxy::forward::set_connector_override(Some(connector));
+    agentsandbox_proxy::config::global_config::set_inference_routes(routes, None);
+    agentsandbox_proxy::config::global_config::set_inference_router_override(None);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    tokio::spawn(serve(listener));
     port
 }
 
@@ -326,13 +338,13 @@ fn split_echo(echo: &str) -> (String, String, String, String) {
 async fn inference_route_real_e2e_all() {
     // 单测试函数二进制（无并行同进程用例）——env 与日志捕获无竞争，
     // 不持 serial guard（避免跨 await 持锁）。
-    let capture = logging::testing::install_capture();
+    let capture = response::debug::testing::install_capture();
     let tmp = tempfile::tempdir().unwrap();
     setup_config(&tmp.path().join("config"));
     init(tmp.path().join("config").to_str().unwrap()).unwrap();
 
     // API-Key 经 facade 本地分支下发（真实库加密 + 持久化）。
-    agentsandbox_proxy::facade::set_api_key(ApiKeyRequest {
+    agentsandbox_proxy::set_api_key(ApiKeyRequest {
         action: ApiKeyAction::Set,
         items: vec![ApiKeyItem {
             model_id: "qwen36-35b-vl".to_string(),
@@ -368,7 +380,7 @@ async fn inference_route_real_e2e_all() {
     let debug_events: Vec<String> = capture
         .events()
         .into_iter()
-        .filter(|e| e.kind == LogKind::Run && e.level == logging::LogLevel::Debug)
+        .filter(|e| e.kind == LogKind::Run && e.level == response::LogLevel::Debug)
         .map(|e| e.message)
         .collect();
     let input = debug_events

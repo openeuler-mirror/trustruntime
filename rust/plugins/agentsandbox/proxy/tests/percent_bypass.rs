@@ -30,19 +30,20 @@
 //! 全明文 HTTP 路径（无 TLS/CA 依赖）；审计断言 reason/url_path
 //!（url_path 记原始 wire 串——取证视图）。
 
+use agentsandbox_proxy::FlowInfoType;
 mod common;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentsandbox_proxy::cert::ContainerCertServices;
+use agentsandbox_proxy::config::global_config::Registry;
 use agentsandbox_proxy::forward::TargetConnector;
-use agentsandbox_proxy::logging::{self, LogKind};
-use agentsandbox_proxy::model::{
+use agentsandbox_proxy::init::serve;
+use agentsandbox_proxy::response::{self, LogKind};
+use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::{
     Action, FilterConfig, HostRule, HostType, Policy, Reason, RuleAction, RuleSet, TargetRule,
 };
-use agentsandbox_proxy::registry::Registry;
-use agentsandbox_proxy::server::{serve, ServeContext};
 use common::TEST_DOMAIN;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -133,17 +134,20 @@ async fn spawn_path_echo_target() -> u16 {
 }
 
 /// 装配 serve（路径级 deny 配置 + 路径回显目标 + 出站覆盖到本地）。
-async fn setup(target_port: u16) -> (u16, logging::testing::CaptureGuard) {
-    let capture = logging::testing::install_capture();
+async fn setup(target_port: u16) -> (u16, response::debug::testing::CaptureGuard) {
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
-    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
-        Some(agentsandbox_proxy::model::ResolverOutput {
-            policy_key: "c-test".to_string(),
-            binary_path: "/usr/bin/pct-e2e".to_string(),
-        })
-    }));
+    registry.register_identity_resolver(
+        Arc::new(|_src, _dst, _proto, _ctx| {
+            Some(agentsandbox_proxy::ResolverOutput {
+                key: "c-test".to_string(),
+                flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/pct-e2e".to_string())],
+            })
+        }),
+        None,
+    );
     registry
-        .set_container_config("c-test", fc_path_deny())
+        .set_filter_config("c-test", fc_path_deny())
         .unwrap();
     let cert_services = Arc::new(ContainerCertServices::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -152,10 +156,13 @@ async fn setup(target_port: u16) -> (u16, logging::testing::CaptureGuard) {
         Arc::new(rustls::RootCertStore::empty()),
         Duration::from_secs(5),
     ));
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.target_port_override = Some(target_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    // 全局运行态注入（serve 经 production_* 单例取用）+ 出站覆盖到本地目标。
+    common::inject_runtime(registry, cert_services, connector);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    tokio::spawn(serve(listener));
     (port, capture)
 }
 
@@ -204,7 +211,7 @@ async fn get(port: u16, path: &str) -> (u16, String) {
 }
 
 /// 审计条目提取。
-fn audits(capture: &logging::testing::CaptureGuard) -> Vec<logging::LogEvent> {
+fn audits(capture: &response::debug::testing::CaptureGuard) -> Vec<response::LogEvent> {
     capture
         .events()
         .into_iter()

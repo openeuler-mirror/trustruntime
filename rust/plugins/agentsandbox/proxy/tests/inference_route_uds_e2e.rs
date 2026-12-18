@@ -18,21 +18,22 @@
 //!
 //! env 为进程全局变量——单测试入口内串行执行全部场景。
 
+use agentsandbox_proxy::FlowInfoType;
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agentsandbox_proxy::cert::ContainerCertServices;
-use agentsandbox_proxy::inference_uds::{
+use agentsandbox_proxy::config::global_config::Registry;
+use agentsandbox_proxy::init::serve;
+use agentsandbox_proxy::response::{self, LogKind};
+use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::utils::inference_uds::{
     UdsEnvelope, UdsModification, UdsRequest, UdsResponse, ROUTE_ENV_VAR,
 };
-use agentsandbox_proxy::logging::{self, LogKind};
-use agentsandbox_proxy::model::{
+use agentsandbox_proxy::{
     Action, CaCert, FilterConfig, HostRule, HostType, InferenceRoute, Policy, Reason, RuleAction,
     RuleSet, TargetRule,
 };
-use agentsandbox_proxy::registry::Registry;
-use agentsandbox_proxy::server::{serve, ServeContext};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -75,8 +76,8 @@ fn client_roots() -> rustls::RootCertStore {
 
 fn target_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -306,19 +307,22 @@ fn spawn_uds_server() -> UdsServer {
 
 // ===== proxy 装配（默认 UdsRouteDispatcher——env 分发）=====
 
-async fn spawn_proxy(target_port: u16) -> (u16, logging::testing::CaptureGuard) {
-    let capture = logging::testing::install_capture();
+async fn spawn_proxy(target_port: u16) -> (u16, response::debug::testing::CaptureGuard) {
+    let capture = response::debug::testing::install_capture();
     let registry = Arc::new(Registry::new());
-    registry.register_identity_resolver(Arc::new(|_src, _dst, _proto| {
-        Some(agentsandbox_proxy::model::ResolverOutput {
-            policy_key: "c-test".to_string(),
-            binary_path: "/usr/bin/uds-bin".to_string(),
-        })
-    }));
+    registry.register_identity_resolver(
+        Arc::new(|_src, _dst, _proto, _ctx| {
+            Some(agentsandbox_proxy::ResolverOutput {
+                key: "c-test".to_string(),
+                flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/uds-bin".to_string())],
+            })
+        }),
+        None,
+    );
     // 命中路由列表的请求走推理裁决（deny-all 配置——非推理路径必 403，
     // 构成「确经推理路由」的旁通证明）。
     registry
-        .set_container_config(
+        .set_filter_config(
             "c-test",
             FilterConfig {
                 default_policy: Policy::Deny,
@@ -359,16 +363,26 @@ async fn spawn_proxy(target_port: u16) -> (u16, logging::testing::CaptureGuard) 
         Arc::new(client_roots()),
         Duration::from_secs(5),
     ));
-    // 默认 ServeContext（router = UdsRouteDispatcher：env 分发）。
-    let mut ctx = ServeContext::new(registry, cert_services, connector);
-    ctx.inference_routes = vec![route(TEST_DOMAIN, "/v1/infer")];
-    ctx.target_port_override = Some(target_port);
-    ctx.target_host_override = Some("127.0.0.1".to_string());
-    tokio::spawn(serve(listener, Arc::new(ctx)));
+    // 全局运行态注入（router 覆盖不设——默认 UdsRouteDispatcher：env 分发）。
+    agentsandbox_proxy::config::global_config::set_components_override(Some((
+        registry,
+        cert_services,
+    )));
+    agentsandbox_proxy::forward::set_connector_override(Some(connector));
+    agentsandbox_proxy::config::global_config::set_inference_routes(
+        vec![route(TEST_DOMAIN, "/v1/infer")],
+        None,
+    );
+    agentsandbox_proxy::config::global_config::set_inference_router_override(None);
+    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
+    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
+        "127.0.0.1".to_string(),
+    ));
+    tokio::spawn(serve(listener));
     (port, capture)
 }
 
-fn audit_events(capture: &logging::testing::CaptureGuard) -> Vec<logging::LogEvent> {
+fn audit_events(capture: &response::debug::testing::CaptureGuard) -> Vec<response::LogEvent> {
     capture
         .events()
         .into_iter()
@@ -563,7 +577,7 @@ async fn case_api_key_uds_and_local(server: &UdsServer) {
     })
     .expect("local api key set");
     assert_eq!(
-        agentsandbox_proxy::inference_uds::stub_api_key_for("M1").as_deref(),
+        agentsandbox_proxy::utils::inference_uds::stub_api_key_for("M1").as_deref(),
         Some("k1"),
         "本地真实存储应可查（解密后明文）"
     );
@@ -576,7 +590,7 @@ async fn case_api_key_uds_and_local(server: &UdsServer) {
     })
     .expect("local api key delete");
     assert_eq!(
-        agentsandbox_proxy::inference_uds::stub_api_key_for("M1"),
+        agentsandbox_proxy::utils::inference_uds::stub_api_key_for("M1"),
         None,
         "删除后本地存储应为空"
     );
