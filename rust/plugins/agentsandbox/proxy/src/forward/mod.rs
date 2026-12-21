@@ -27,6 +27,9 @@
 //! read_request_head 手写 HTTP 解析）已随 hyper 服务模型接线退役——
 //! 逐请求求值由 proto 层的 hyper service 闭包承接（存疑 Q3 闭环）。
 
+pub mod context;
+pub mod inference_uds;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +38,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
-use crate::config::global_config::{self, Protocol};
 use crate::config::upstream_env::UpstreamEndpoint;
 use crate::response::Reason;
 
@@ -220,13 +222,6 @@ pub fn production_connector() -> Arc<TargetConnector> {
 
 /// 加载系统信任锚（platform certs；失败时返回错误由调用方告警）。
 fn load_system_roots(roots: &mut rustls::RootCertStore) -> Result<(), String> {
-    let certs = rustls_native_roots(roots)?;
-    let _ = certs;
-    Ok(())
-}
-
-/// 平台根证书加载（UNIX 标准路径；无三方依赖的最小实现）。
-fn rustls_native_roots(roots: &mut rustls::RootCertStore) -> Result<usize, String> {
     use std::io::Read as _;
     let mut count = 0usize;
     for path in [
@@ -247,7 +242,7 @@ fn rustls_native_roots(roots: &mut rustls::RootCertStore) -> Result<usize, Strin
             }
         }
         if count > 0 {
-            return Ok(count);
+            return Ok(());
         }
     }
     Err("no system root store found".to_string())
@@ -261,33 +256,7 @@ fn rustls_native_roots(roots: &mut rustls::RootCertStore) -> Result<usize, Strin
 /// miss 承接：配置 503 / TLS CA 缺失拒握手 / binary_not_found。
 /// `ctx`（注册期上下文）每次回调透传给 resolver（proxy 不解析）。
 pub fn resolve_identity(peer: SocketAddr, local: SocketAddr) -> (String, Option<String>) {
-    let registry = global_config::production_components().0;
-    let Some((resolver, ctx)) = registry.identity_resolver() else {
-        crate::log_warn!(
-            "server",
-            "identity resolve: no resolver registered (peer={peer}, local={local}, proto=tcp)"
-        );
-        return (crate::response::group_id_stub(), None);
-    };
-    let out = resolver(peer, local, Protocol::Tcp, ctx.as_deref());
-    let resolved = match out {
-        Some(out) if !out.key.is_empty() => {
-            let binary_path = out
-                .flow_info
-                .iter()
-                .find_map(global_config::FlowInfoType::binary_path)
-                .filter(|p| !p.is_empty());
-            (out.key, binary_path)
-        }
-        _ => (crate::response::group_id_stub(), None),
-    };
-    crate::log_debug!(
-        "server",
-        "identity resolve: peer={peer} local={local} proto=tcp -> policy_key={} binary={:?}",
-        resolved.0,
-        resolved.1
-    );
-    resolved
+    crate::config::streams_handler::resolve_identity(peer, local)
 }
 
 /// 明文 TCP 目标连接（单一 deadline 预算；DNS 解析内建于
@@ -874,7 +843,7 @@ mod tests {
         // 原始错误日志（server 子系统 warn 级，含 host/port 与 err 串）。
         let logged = capture.events().into_iter().any(|e| {
             e.subsystem == "server"
-                && e.level == crate::response::audit::LogLevel::Warn
+                && e.level == crate::response::LogLevel::Warn
                 && e.message.contains("plain target connect failed")
                 && e.message.contains("port=")
         });
@@ -903,7 +872,7 @@ mod tests {
 
         let logged = capture.events().into_iter().any(|e| {
             e.subsystem == "server"
-                && e.level == crate::response::audit::LogLevel::Debug
+                && e.level == crate::response::LogLevel::Debug
                 && e.message.contains("plain target connected")
         });
         assert!(logged, "plain connect success must be observed (debug)");

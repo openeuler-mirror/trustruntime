@@ -23,14 +23,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agentsandbox_proxy::ask::{ActionAskHandler, ActionAskRequest, ActionAskResponse, AskAction};
+use agentsandbox_proxy::{ActionAskHandler, ActionAskRequest, ActionAskResponse, AskAction};
 use agentsandbox_proxy::config::global_config::Registry;
 use agentsandbox_proxy::init::serve;
 use agentsandbox_proxy::response::{self, LogKind};
-use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::config::cert::ContainerCertServices;
 use agentsandbox_proxy::{
-    Action, AuditEntryType, CaCert, FilterConfig, HostRule, HostType, Policy, Reason, RuleAction,
-    RuleSet, SystemConfig, TargetRule, SCENARIO_LIB,
+    Action, CaCert, FilterConfig, HostRule, HostType, Policy, Reason, RuleAction,
 };
 use common::TEST_DOMAIN;
 
@@ -162,8 +161,8 @@ async fn tls_client(
 /// e2e CA 为目标域名签发证书的 TLS acceptor。
 fn e2e_ca_target_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::config::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::config::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -257,7 +256,8 @@ async fn setup(
         registry.set_system_config(SystemConfig {
             feature_config: Default::default(),
             ask_timeout_ms: ms,
-        });
+        })
+        .unwrap();
     }
     let cert_services = Arc::new(ContainerCertServices::new());
     let (ca_pem, key_pem) = test_ca_material();
@@ -279,8 +279,6 @@ async fn setup(
     // 全局运行态注入（serve 经 production_* 单例取用）。
     common::inject_runtime(registry.clone(), cert_services, connector);
     if let Some((host, tport)) = target {
-        agentsandbox_proxy::config::global_config::set_target_host_override(Some(host));
-        agentsandbox_proxy::config::global_config::set_target_port_override(Some(tport));
     }
     tokio::spawn(serve(listener));
     (port, registry, capture)
@@ -347,7 +345,7 @@ fn audits(
         .events()
         .into_iter()
         .filter(|e| e.kind == LogKind::Audit)
-        .filter_map(|e| e.audit)
+        .filter_map(|e| serde_json::from_str(&e.message).ok())
         .collect()
 }
 
@@ -404,12 +402,10 @@ async fn case_ask_allowed_forwards() {
     let e = &entries[0];
     assert_eq!(e.action, Action::Allow);
     assert_eq!(e.reason, Reason::Ask);
-    assert_eq!(e.status_code, 200);
-    assert_eq!(e.domain, TEST_DOMAIN);
-    assert_eq!(e.url_path, "/v1/chat");
-    assert_eq!(e.method, "GET");
-    assert_eq!(e.entry_type, AuditEntryType::Audit);
-    assert_eq!(e.scenario, SCENARIO_LIB);
+    assert_eq!(e.status_code(), 200);
+    assert_eq!(e.domain(), TEST_DOMAIN);
+    assert_eq!(e.url_path(), "/v1/chat");
+    assert_eq!(e.method(), "GET");
 }
 
 // A2：handler 拒绝 → 403 + 审计（deny, reason=ask）。
@@ -441,8 +437,8 @@ async fn case_ask_denied_403() {
     let e = &entries[0];
     assert_eq!(e.action, Action::Deny);
     assert_eq!(e.reason, Reason::Ask);
-    assert_eq!(e.status_code, 0);
-    assert_eq!(e.method, "POST");
+    assert_eq!(e.status_code(), 0);
+    assert_eq!(e.method(), "POST");
 }
 
 // A3：未注册 handler → fail-closed 403 + 审计 reason=ask_handler_missing。
@@ -466,7 +462,7 @@ async fn case_ask_no_handler_fail_closed() {
     let e = &entries[0];
     assert_eq!(e.action, Action::Deny);
     assert_eq!(e.reason, Reason::AskHandlerMissing);
-    assert_eq!(e.status_code, 0);
+    assert_eq!(e.status_code(), 0);
 }
 
 // A4：ask 超时（ask_timeout_ms=150，handler 延迟 10s）→ 403 +

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 /// 连接协议判定（首字节嗅探，2026-09-01 方案 B）。
 ///
-/// 与 [`crate::config::global_config::Protocol`]（传输层协议，resolver
+/// 与 [`crate::config::streams_handler::Protocol`]（传输层协议，resolver
 /// 入参）区分：本枚举为嗅探出的应用层承载形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SniffedProtocol {

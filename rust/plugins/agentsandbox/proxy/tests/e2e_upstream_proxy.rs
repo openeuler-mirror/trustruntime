@@ -33,7 +33,7 @@ use agentsandbox_proxy::config::upstream_env::UpstreamEndpoint;
 use agentsandbox_proxy::forward::TargetConnector;
 use agentsandbox_proxy::init::serve;
 use agentsandbox_proxy::response::{self, LogKind};
-use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::config::cert::ContainerCertServices;
 use agentsandbox_proxy::{
     Action, CaCert, FilterConfig, HostRule, HostType, Policy, Reason, RuleAction, RuleSet,
     TargetRule,
@@ -106,8 +106,8 @@ fn client_roots() -> rustls::RootCertStore {
 /// fake TLS 目标 acceptor（测试 CA 为目标域名签发）。
 fn target_tls_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::config::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::config::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -457,12 +457,13 @@ fn fc_path_deny(domain: &str) -> FilterConfig {
     }
 }
 
-/// 审计条目提取。
-fn audits(capture: &response::debug::testing::CaptureGuard) -> Vec<response::LogEvent> {
+/// 审计条目提取（从 LogEvent.message JSON 反序列化）。
+fn audits(capture: &response::debug::testing::CaptureGuard) -> Vec<response::audit::AuditLogEntry> {
     capture
         .events()
         .into_iter()
         .filter(|e| e.kind == LogKind::Audit)
+        .filter_map(|e| serde_json::from_str(&e.message).ok())
         .collect()
 }
 
@@ -480,9 +481,9 @@ async fn case_u1_https_via_upstream_forward() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Allow);
-    assert_eq!(entry.status_code, 200, "真实目标响应码经隧道回传");
+    assert_eq!(entry.status_code(), 200, "真实目标响应码经隧道回传");
     assert_eq!(entry.reason, Reason::WhitelistMatch);
 }
 
@@ -501,9 +502,9 @@ async fn case_u2_plain_via_upstream_tunnel() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Allow);
-    assert_eq!(entry.status_code, 200);
+    assert_eq!(entry.status_code(), 200);
 }
 
 // U3：上游拒绝 CONNECT（403）→ 502 + 审计 deny（TargetTlsError——上游侧
@@ -519,10 +520,10 @@ async fn case_u3_upstream_rejects_connect() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::TargetTlsError, "CONNECT 拒绝归类");
-    assert_eq!(entry.status_code, 0);
+    assert_eq!(entry.status_code(), 0);
 }
 
 // U4：上游不可达（TCP 拒绝）→ 502 + ConnectionRefused 精确归类。
@@ -536,7 +537,7 @@ async fn case_u4_upstream_refused() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.reason, Reason::ConnectionRefused, "上游 TCP 拒绝归类");
 }
 
@@ -569,8 +570,8 @@ async fn case_u5_vars_independent() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 2, "TLS deny + 明文 allow 两条审计");
-    assert_eq!(events[0].audit.as_ref().unwrap().action, Action::Deny);
-    assert_eq!(events[1].audit.as_ref().unwrap().action, Action::Allow);
+    assert_eq!(events[0].action, Action::Deny);
+    assert_eq!(events[1].action, Action::Allow);
 }
 
 // ===== 显式 CONNECT（正向代理形态，2026-10）=====
@@ -792,8 +793,8 @@ async fn setup_inference_connect(
     agentsandbox_proxy::config::global_config::set_target_host_override(Some(
         "127.0.0.1".to_string(),
     ));
-    agentsandbox_proxy::config::global_config::set_inference_routes(routes, None);
-    agentsandbox_proxy::config::global_config::set_inference_router_override(Some(router));
+    agentsandbox_proxy::config::inference::set_inference_routes(routes, None);
+    agentsandbox_proxy::forward::inference_uds::set_inference_router_override(Some(router));
     tokio::spawn(serve(listener));
     (port, capture)
 }
@@ -835,12 +836,12 @@ async fn case_c1_connect_direct_tunnel() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Allow);
-    assert_eq!(entry.status_code, 200);
+    assert_eq!(entry.status_code(), 200);
     assert_eq!(entry.reason, Reason::WhitelistMatch);
-    assert_eq!(entry.method, "CONNECT");
-    assert_eq!(entry.url_path, "/", "CONNECT path 归一");
+    assert_eq!(entry.method(), "CONNECT");
+    assert_eq!(entry.url_path(), "/", "CONNECT path 归一");
 }
 
 // C2：CONNECT 经上游（upstream_http）→ 200 + 字节流穿双层隧道。
@@ -859,9 +860,9 @@ async fn case_c2_connect_via_upstream() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Allow);
-    assert_eq!(entry.status_code, 200);
+    assert_eq!(entry.status_code(), 200);
 }
 
 // C3：CONNECT 域名不在白名单（default deny）→ 403 + 审计 deny。
@@ -874,11 +875,11 @@ async fn case_c3_connect_denied_403() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::DefaultPolicy);
-    assert_eq!(entry.status_code, 0);
-    assert_eq!(entry.method, "CONNECT");
+    assert_eq!(entry.status_code(), 0);
+    assert_eq!(entry.method(), "CONNECT");
 }
 
 // C4：CONNECT-MITM 内部请求出站 refused（直连，无上游）→ 隧道门 200
@@ -896,9 +897,9 @@ async fn case_c4_connect_outbound_refused() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 2, "CONNECT allow(200) + 内部请求 deny");
-    assert_eq!(events[0].audit.as_ref().unwrap().action, Action::Allow);
+    assert_eq!(events[0].action, Action::Allow);
     assert_eq!(
-        events[1].audit.as_ref().unwrap().reason,
+        events[1].reason,
         Reason::ConnectionRefused
     );
 }
@@ -919,7 +920,7 @@ async fn case_c5_connect_upstream_rejects() {
     let events = audits(&capture);
     assert_eq!(events.len(), 2);
     assert_eq!(
-        events[1].audit.as_ref().unwrap().reason,
+        events[1].reason,
         Reason::TargetTlsError,
         "上游 CONNECT 拒绝归类"
     );
@@ -961,11 +962,11 @@ async fn case_c6_inference_connect_forward_tunnel() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Allow);
     assert_eq!(entry.reason, Reason::InferenceRoute);
-    assert_eq!(entry.status_code, 200);
-    assert_eq!(entry.method, "CONNECT");
+    assert_eq!(entry.status_code(), 200);
+    assert_eq!(entry.method(), "CONNECT");
 }
 
 // C7：推理宿主命中 CONNECT + 库裁决 Block → 403 + 审计
@@ -986,10 +987,10 @@ async fn case_c7_inference_connect_block_403() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::InferenceRoute);
-    assert_eq!(entry.status_code, 0);
+    assert_eq!(entry.status_code(), 0);
 }
 
 /// 结果构造辅助（无修改列表）。
@@ -1029,21 +1030,21 @@ async fn case_m1_connect_mitm_path_deny() {
     // 审计双层：两次 CONNECT allow + 内部 deny(403) + 内部 allow(200)。
     let events = audits(&capture);
     assert_eq!(events.len(), 4);
-    let e = |i: usize| events[i].audit.as_ref().unwrap();
+    let e = |i: usize| &events[i];
     assert_eq!(
-        (e(0).action, e(0).method.as_str()),
+        (e(0).action, e(0).method().as_str()),
         (Action::Allow, "CONNECT")
     );
     assert_eq!(
-        (e(1).action, e(1).method.as_str(), e(1).url_path.as_str()),
+        (e(1).action, e(1).method().as_str(), e(1).url_path().as_str()),
         (Action::Deny, "GET", "/blocked")
     );
     assert_eq!(
-        (e(2).action, e(2).method.as_str()),
+        (e(2).action, e(2).method().as_str()),
         (Action::Allow, "CONNECT")
     );
     assert_eq!(
-        (e(3).action, e(3).method.as_str(), e(3).status_code),
+        (e(3).action, e(3).method().as_str(), e(3).status_code()),
         (Action::Allow, "GET", 200)
     );
 }
@@ -1063,7 +1064,7 @@ async fn case_m2_connect_mitm_forward() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 2, "CONNECT allow + 内部请求 allow");
-    let e = |i: usize| events[i].audit.as_ref().unwrap();
+    let e = |i: usize| &events[i];
     assert_eq!(e(0).method, "CONNECT");
     assert_eq!(e(1).method, "GET");
     assert_eq!(e(1).url_path, "/v1/chat", "内部请求 path 完整可观测");
@@ -1098,10 +1099,10 @@ async fn case_m3_connect_ca_missing_403() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::CaError);
-    assert_eq!(entry.method, "CONNECT");
+    assert_eq!(entry.method(), "CONNECT");
 }
 
 // M5：客户端不信任 proxy CA → 隧道门 200，内部 TLS 握手失败（连接
@@ -1167,17 +1168,17 @@ async fn case_c8_inference_connect_mitm_full_path() {
     // 真实 status)。
     let events = audits(&capture);
     assert_eq!(events.len(), 2);
-    let e = |i: usize| events[i].audit.as_ref().unwrap();
+    let e = |i: usize| &events[i];
     assert_eq!(
-        (e(0).reason, e(0).method.as_str()),
+        (e(0).reason, e(0).method().as_str()),
         (Reason::InferenceRoute, "CONNECT")
     );
     assert_eq!(
         (
             e(1).reason,
-            e(1).method.as_str(),
-            e(1).url_path.as_str(),
-            e(1).status_code
+            e(1).method().as_str(),
+            e(1).url_path().as_str(),
+e(1).status_code()
         ),
         (Reason::InferenceRoute, "GET", "/v1/chat", 200)
     );
@@ -1217,10 +1218,10 @@ async fn case_w1_plain_upgrade_via_upstream() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Allow);
-    assert_eq!(entry.status_code, 101);
-    assert_eq!(entry.method.as_str(), "GET");
+    assert_eq!(entry.status_code(), 101);
+    assert_eq!(entry.method(), "GET");
 }
 
 // W2：Upgrade 策略 deny（域名不在白名单 → default deny）→ 403（未发
@@ -1237,11 +1238,11 @@ async fn case_w2_upgrade_denied_403() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::DefaultPolicy);
-    assert_eq!(entry.status_code, 0);
-    assert_eq!(entry.method.as_str(), "GET");
+    assert_eq!(entry.status_code(), 0);
+    assert_eq!(entry.method(), "GET");
 }
 
 // W3：CONNECT-MITM 隧道内 wss（显式模式）——CONNECT 门 200 → MITM →
@@ -1268,13 +1269,13 @@ async fn case_w3_mitm_inner_wss() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 2, "CONNECT allow(200) + 升级 allow(101)");
-    let e = |i: usize| events[i].audit.as_ref().unwrap();
+    let e = |i: usize| &events[i];
     assert_eq!(
-        (e(0).action, e(0).method.as_str(), e(0).status_code),
+        (e(0).action, e(0).method().as_str(), e(0).status_code()),
         (Action::Allow, "CONNECT", 200)
     );
     assert_eq!(
-        (e(1).action, e(1).method.as_str(), e(1).status_code),
+        (e(1).action, e(1).method().as_str(), e(1).status_code),
         (Action::Allow, "GET", 101)
     );
 }

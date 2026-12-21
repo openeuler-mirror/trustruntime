@@ -30,7 +30,7 @@ const ENCRYPTION_KEY: &str = "X43uDpE8Q/tC0NGIUY81vCS7CalCk405XxxQ/3hR/NQ=";
 #[tokio::test]
 async fn proxy_init_initializes_inference_router() {
     // 本地分支前提：UDS 远程模式关闭（本测试二进制内恒未设，防御性清除）。
-    std::env::remove_var(agentsandbox_proxy::utils::inference_uds::ROUTE_ENV_VAR);
+    std::env::remove_var(agentsandbox_proxy::forward::inference_uds::ROUTE_ENV_VAR);
 
     // 启动契约前置：bind_listener 先行绑定（pre-init 仅存储监听集）。
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

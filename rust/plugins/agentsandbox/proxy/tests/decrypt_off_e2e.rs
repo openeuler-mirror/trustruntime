@@ -26,7 +26,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agentsandbox_proxy::ask::{ActionAskHandler, ActionAskRequest, ActionAskResponse, AskAction};
+use agentsandbox_proxy::{ActionAskHandler, ActionAskRequest, ActionAskResponse, AskAction};
 use agentsandbox_proxy::config::global_config::Registry;
 use agentsandbox_proxy::init::serve;
 use agentsandbox_proxy::response::{self, LogKind};
@@ -156,8 +156,8 @@ fn target_client_roots() -> rustls::RootCertStore {
 /// 本地 TLS fake 目标（真实证书——端到端直通验证）。
 async fn tls_echo_target() -> u16 {
     let (ca_pem, key_pem) = test_target_ca();
-    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::config::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::config::cert::CertIssuer::new(parsed)
         .issue(TEST_DOMAIN)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -244,11 +244,11 @@ async fn setup(
             decrypt_enabled: false,
         },
         ask_timeout_ms: 300_000,
-    });
+    }).unwrap();
     if let Some(h) = handler {
         registry.register_ask_handler(h);
     }
-    let cert_services = Arc::new(agentsandbox_proxy::utils::cert::ContainerCertServices::new());
+    let cert_services = Arc::new(agentsandbox_proxy::config::cert::ContainerCertServices::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connector = Arc::new(agentsandbox_proxy::forward::TargetConnector::new(
@@ -257,8 +257,6 @@ async fn setup(
     ));
     // 全局运行态注入（serve 经 production_* 单例取用）。
     common::inject_runtime(registry.clone(), cert_services, connector);
-    agentsandbox_proxy::config::global_config::set_target_host_override(Some(target.0));
-    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target.1));
     tokio::spawn(serve(listener));
     (port, registry, capture)
 }
@@ -380,7 +378,7 @@ fn audits(
         .events()
         .into_iter()
         .filter(|e| e.kind == LogKind::Audit)
-        .filter_map(|e| e.audit)
+        .filter_map(|e| serde_json::from_str(&e.message).ok())
         .collect()
 }
 
@@ -452,8 +450,8 @@ async fn case_connect_host_deny_403() {
     let e = &entries[0];
     assert_eq!(e.action, Action::Deny);
     assert_eq!(e.reason, Reason::BlacklistMatch);
-    assert_eq!(e.method, "CONNECT");
-    assert_eq!(e.url_path, "/", "CONNECT 归一化 path");
+    assert_eq!(e.method(), "CONNECT");
+    assert_eq!(e.url_path(), "/", "CONNECT 归一化 path");
 }
 
 // D4：CONNECT allow → 200 + 隧道内部**纯盲**（非 CONNECT 流量）：
@@ -492,8 +490,8 @@ async fn case_connect_allow_tunnel_blind_interior() {
     assert_eq!(entries.len(), 1);
     let e = &entries[0];
     assert_eq!(e.action, Action::Allow);
-    assert_eq!(e.status_code, 200);
-    assert_eq!(e.method, "CONNECT");
+    assert_eq!(e.status_code(), 200);
+    assert_eq!(e.method(), "CONNECT");
     assert_eq!(e.rule_id.as_deref(), Some("rule-deg-001"));
 }
 
@@ -532,7 +530,7 @@ async fn case_connect_ask() {
     let e = &entries[0];
     assert_eq!(e.action, Action::Allow);
     assert_eq!(e.reason, Reason::Ask);
-    assert_eq!(e.status_code, 200);
+    assert_eq!(e.status_code(), 200);
 }
 
 // D6：切回 decrypt_enabled=true → MITM 恢复（注入容器 CA 后动态证书
@@ -560,8 +558,8 @@ async fn case_toggle_back_to_mitm() {
             decrypt_enabled: false,
         },
         ask_timeout_ms: 300_000,
-    });
-    let cert_services = Arc::new(agentsandbox_proxy::utils::cert::ContainerCertServices::new());
+    }).unwrap();
+    let cert_services = Arc::new(agentsandbox_proxy::config::cert::ContainerCertServices::new());
     // MITM CA（供切回后动态证书签发）——客户端信任同一 CA。
     let (ca_pem, key_pem) = mitm_ca_material();
     cert_services
@@ -581,10 +579,8 @@ async fn case_toggle_back_to_mitm() {
     ));
     // 全局运行态注入（serve 经 production_* 单例取用）。
     common::inject_runtime(registry.clone(), cert_services, connector);
-    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
         "127.0.0.1".to_string(),
     ));
-    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
     tokio::spawn(serve(listener));
 
     // 降级阶段：透明 TLS 纯盲直通（真目标证书）+ 零审计。
@@ -602,7 +598,7 @@ async fn case_toggle_back_to_mitm() {
             decrypt_enabled: true,
         },
         ask_timeout_ms: 300_000,
-    });
+    }).unwrap();
     {
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
@@ -637,8 +633,8 @@ async fn case_toggle_back_to_mitm() {
         let entries = audits(&capture);
         assert_eq!(entries.len(), 1);
         let e = &entries[0];
-        assert_eq!(e.method, "GET", "MITM 审计恢复真实 method");
-        assert_eq!(e.url_path, "/v1/chat", "MITM 审计恢复真实 path");
+        assert_eq!(e.method(), "GET", "MITM 审计恢复真实 method");
+        assert_eq!(e.url_path(), "/v1/chat", "MITM 审计恢复真实 path");
         assert_eq!(e.reason, Reason::WhitelistMatch, "全维求值恢复");
     }
 }

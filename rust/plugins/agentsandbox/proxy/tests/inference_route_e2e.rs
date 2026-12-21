@@ -28,7 +28,7 @@ use agentsandbox_inference::{
 use agentsandbox_proxy::config::global_config::Registry;
 use agentsandbox_proxy::init::serve;
 use agentsandbox_proxy::response::{self, LogKind};
-use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::config::cert::ContainerCertServices;
 use agentsandbox_proxy::{
     Action, CaCert, FilterConfig, HostRule, HostType, InferenceRoute, Policy, Reason, RuleAction,
     RuleSet, TargetRule,
@@ -109,8 +109,8 @@ fn client_roots() -> rustls::RootCertStore {
 /// 以测试 CA 为目标域名签发证书的 TLS acceptor（目标信任锚一致性）。
 fn target_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::config::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::config::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -260,8 +260,8 @@ async fn spawn_proxy(
     agentsandbox_proxy::forward::set_connector_override(Some(connector));
     agentsandbox_proxy::config::global_config::set_target_port_override(None);
     agentsandbox_proxy::config::global_config::set_target_host_override(None);
-    agentsandbox_proxy::config::global_config::set_inference_routes(routes, None);
-    agentsandbox_proxy::config::global_config::set_inference_router_override(router);
+    agentsandbox_proxy::config::inference::set_inference_routes(routes, None);
+    agentsandbox_proxy::forward::inference_uds::set_inference_router_override(router);
     agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
     agentsandbox_proxy::config::global_config::set_target_host_override(Some(
         "127.0.0.1".to_string(),
@@ -363,12 +363,13 @@ fn allow_domain_fc(domain: &str) -> FilterConfig {
     }
 }
 
-/// 审计事件过滤辅助。
-fn audit_events(capture: &response::debug::testing::CaptureGuard) -> Vec<response::LogEvent> {
+/// 审计条目提取（从 LogEvent.message JSON 反序列化）。
+fn audit_events(capture: &response::debug::testing::CaptureGuard) -> Vec<response::audit::AuditLogEntry> {
     capture
         .events()
         .into_iter()
         .filter(|e| e.kind == LogKind::Audit)
+        .filter_map(|e| serde_json::from_str(&e.message).ok())
         .collect()
 }
 
@@ -400,10 +401,10 @@ async fn case_inf1_matched_forward_forwards_original() {
     // 审计：allow + inference_route + 真实 status。
     let audits = audit_events(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Allow);
     assert_eq!(entry.reason, Reason::InferenceRoute);
-    assert_eq!(entry.status_code, 200);
+    assert_eq!(entry.status_code(), 200);
     assert_eq!(*target_count.lock().unwrap(), 1);
 }
 
@@ -425,10 +426,10 @@ async fn case_inf2_matched_block_returns_403() {
     assert_eq!(status, 403, "body = {body}");
     let audits = audit_events(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::InferenceRoute);
-    assert_eq!(entry.status_code, 0);
+    assert_eq!(entry.status_code(), 0);
     assert_eq!(*target_count.lock().unwrap(), 0, "阻断不得触达目标");
 }
 
@@ -479,7 +480,7 @@ async fn case_inf3_matched_modified_forwards_rewritten() {
     let audits = audit_events(&capture);
     assert_eq!(audits.len(), 1);
     assert_eq!(
-        audits[0].audit.as_ref().unwrap().reason,
+        audits[0].reason,
         Reason::InferenceRoute
     );
 }
@@ -502,10 +503,10 @@ async fn case_inf4_matched_no_config_default_mock() {
     assert_eq!(body, "POST|/v1/infer|orig|mock-body");
     let audits = audit_events(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Allow);
     assert_eq!(entry.reason, Reason::InferenceRoute);
-    assert_eq!(entry.status_code, 200);
+    assert_eq!(entry.status_code(), 200);
 }
 
 // INF-5：同 proxy 上路径二分——命中路径走推理路由（inference_route），
@@ -540,11 +541,11 @@ async fn case_inf5_unmatched_goes_filter_engine() {
     let audits = audit_events(&capture);
     assert_eq!(audits.len(), 2);
     assert_eq!(
-        audits[0].audit.as_ref().unwrap().reason,
+        audits[0].reason,
         Reason::WhitelistMatch
     );
     assert_eq!(
-        audits[1].audit.as_ref().unwrap().reason,
+        audits[1].reason,
         Reason::InferenceRoute
     );
 }

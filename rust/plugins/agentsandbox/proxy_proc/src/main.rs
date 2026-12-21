@@ -10,7 +10,7 @@
 //!   - `AGENTSANDBOX_DECRYPT_ENABLED`（`true`|`false`，默认 `true`）：
 //!     经 `set_system_config` 装配——`false` 为降级模式（不解密 + 仅 host
 //!     维度求值 + http/https 仅处理 CONNECT，其余流量纯盲放过）；
-//!   - `AGENTSANDBOX_ASK_TIMEOUT_MS`（u64，默认 `300_000`；0 = 不超时）；
+//!   - `AGENTSANDBOX_ASK_TIMEOUT_MS`（u64，默认 `10`；0 = 不超时）；
 //!   - `AGENTSANDBOX_ASK_ACTION`（`allow`|`deny`，默认 `allow`）：内置 ask
 //!     决策 handler 的动作——`default_policy=ask` 决议放行/拒绝；
 //!   - 三者非法值均启动 FATAL（与 AGENTSANDBOX_API_KEY 校验风格一致）；
@@ -70,7 +70,7 @@ fn run() -> anyhow::Result<()> {
     // 即生效（无窗口）。env 未设 → 库默认值（行为零差异）；装配经
     // `set_system_config` 落 registry（热读语义由库侧承接）。
     let system_config = parse_system_config()?;
-    set_system_config(system_config);
+    set_system_config(system_config)?;
     register_ask_handler(Arc::new(ProcAskHandler::from_env()?));
     // 启动顺序（AR-005，2026-09-18）：start_proxy（内含推理库初始化）
     // 先于 apply_startup_api_key——key 交付依赖已初始化的全局状态
@@ -261,7 +261,7 @@ struct ProxyProcConfig {
     listen_port: u16,
     inference_route: Option<InferenceRoute>,
     /// 启动期 API key 配置（AGENTSANDBOX_API_KEY——2026-09-17）。
-    api_key: Option<agentsandbox_proxy::ApiKeyRequest>,
+    api_key: Option<agentsandbox_inference::ApiKeyRequest>,
     /// 推理路由真实库配置目录（AGENT_ROUTER_CONFIG_DIR——可选）：
     /// 经 `set_inference_routes` 注入，由 `proxy_init` 统一
     /// 初始化（未设 → 内嵌默认配置）。
@@ -320,56 +320,40 @@ impl ProxyProcConfig {
 /// Parses the system-level config from env vars (2026-12，启动期一次性装配).
 ///
 /// - `AGENTSANDBOX_DECRYPT_ENABLED`（默认 true——未设/空 = 库默认行为）；
-/// - `AGENTSANDBOX_ASK_TIMEOUT_MS`（默认 300_000；0 = 不超时）。
+/// - `AGENTSANDBOX_ASK_TIMEOUT_MS`（默认 10；0 = 不超时）。
 ///
 /// 未设/空 → 默认值；非法值 → Err（FATAL——与 api_key 校验风格一致）。
 /// 日志仅输出解析结果（布尔/数值——无敏感内容）。
 fn parse_system_config() -> anyhow::Result<SystemConfig> {
     let decrypt = std::env::var("AGENTSANDBOX_DECRYPT_ENABLED").unwrap_or_default();
-    let decrypt = if decrypt.trim().is_empty() {
-        None
-    } else {
-        Some(decrypt.trim())
-    };
+    let decrypt = if decrypt.trim().is_empty() { None } else { Some(decrypt.trim()) };
     let ask_timeout = std::env::var("AGENTSANDBOX_ASK_TIMEOUT_MS").unwrap_or_default();
-    let ask_timeout = if ask_timeout.trim().is_empty() {
-        None
-    } else {
-        Some(ask_timeout.trim())
-    };
-    let sc = SystemConfig {
-        feature_config: parse_decrypt_enabled(decrypt)?,
-        ask_timeout_ms: parse_ask_timeout_ms(ask_timeout)?,
-    };
+    let ask_timeout = if ask_timeout.trim().is_empty() { None } else { Some(ask_timeout.trim()) };
+
+    let mut sc = SystemConfig::default();
+    sc.feature.decrypt_enabled = parse_decrypt_enabled(decrypt)?;
+    sc.connection.ask_timeout = parse_ask_timeout_secs(ask_timeout)?;
+
     eprintln!(
-        "[INFO] proxy_proc: system config loaded: decrypt_enabled={} ask_timeout_ms={}",
-        sc.feature_config.decrypt_enabled, sc.ask_timeout_ms
+        "[INFO] proxy_proc: system config loaded: decrypt_enabled={} ask_timeout={}",
+        sc.feature.decrypt_enabled, sc.connection.ask_timeout
     );
     Ok(sc)
 }
 
-/// decrypt 开关解析（纯函数——便于单测）：None → 默认 true。
-fn parse_decrypt_enabled(raw: Option<&str>) -> anyhow::Result<agentsandbox_proxy::FeatureConfig> {
-    let decrypt_enabled = match raw {
-        None | Some("true") => true,
-        Some("false") => false,
-        Some(other) => anyhow::bail!(
-            "AGENTSANDBOX_DECRYPT_ENABLED must be \"true\" or \"false\", got: {}",
-            other
-        ),
-    };
-    Ok(agentsandbox_proxy::FeatureConfig { decrypt_enabled })
+fn parse_decrypt_enabled(raw: Option<&str>) -> anyhow::Result<bool> {
+    match raw {
+        None | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => anyhow::bail!("AGENTSANDBOX_DECRYPT_ENABLED must be \"true\" or \"false\", got: {}", other),
+    }
 }
 
-/// ask 超时解析（纯函数——便于单测）：None → 默认 300_000。
-fn parse_ask_timeout_ms(raw: Option<&str>) -> anyhow::Result<u64> {
+fn parse_ask_timeout_secs(raw: Option<&str>) -> anyhow::Result<u64> {
     match raw {
-        None => Ok(300_000),
+        None => Ok(10),
         Some(s) => s.parse::<u64>().map_err(|_| {
-            anyhow::anyhow!(
-                "AGENTSANDBOX_ASK_TIMEOUT_MS must be a valid u64, got: {}",
-                s
-            )
+            anyhow::anyhow!("AGENTSANDBOX_ASK_TIMEOUT must be a valid u64, got: {}", s)
         }),
     }
 }
@@ -408,8 +392,8 @@ fn parse_agent_router_config_dir() -> anyhow::Result<Option<String>> {
 /// Malformed pairs (missing colon / empty fields) → Err (FATAL —
 /// consistent with inference_route).
 /// Log carries item count only (no key content — security).
-fn parse_api_key() -> anyhow::Result<Option<agentsandbox_proxy::ApiKeyRequest>> {
-    use agentsandbox_proxy::{ApiKeyAction, ApiKeyItem, ApiKeyRequest};
+fn parse_api_key() -> anyhow::Result<Option<agentsandbox_inference::ApiKeyRequest>> {
+    use agentsandbox_inference::{ApiKeyAction, ApiKeyItem, ApiKeyRequest};
 
     let raw = match std::env::var("AGENTSANDBOX_API_KEY") {
         Ok(v) => v,
@@ -507,11 +491,11 @@ mod tests {
         assert!(parse_decrypt_enabled(Some("yes")).is_err());
         assert!(parse_decrypt_enabled(Some("")).is_err());
 
-        // ask 超时：未设 → 300_000；0 = 不超时合法；非法 u64 / 负数拒绝。
-        assert_eq!(parse_ask_timeout_ms(None).unwrap(), 300_000);
-        assert_eq!(parse_ask_timeout_ms(Some("1500")).unwrap(), 1_500);
-        assert_eq!(parse_ask_timeout_ms(Some("0")).unwrap(), 0);
-        assert!(parse_ask_timeout_ms(Some("abc")).is_err());
-        assert!(parse_ask_timeout_ms(Some("-1")).is_err());
+        // ask 超时：未设 → 10；0 = 不超时合法；非法 u64 / 负数拒绝。
+        assert_eq!(parse_ask_timeout_secs(None).unwrap(), 10);
+        assert_eq!(parse_ask_timeout_secs(Some("1500")).unwrap(), 1_500);
+        assert_eq!(parse_ask_timeout_secs(Some("0")).unwrap(), 0);
+        assert!(parse_ask_timeout_secs(Some("abc")).is_err());
+        assert!(parse_ask_timeout_secs(Some("-1")).is_err());
     }
 }

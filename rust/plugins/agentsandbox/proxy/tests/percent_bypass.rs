@@ -40,7 +40,7 @@ use agentsandbox_proxy::config::global_config::Registry;
 use agentsandbox_proxy::forward::TargetConnector;
 use agentsandbox_proxy::init::serve;
 use agentsandbox_proxy::response::{self, LogKind};
-use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::config::cert::ContainerCertServices;
 use agentsandbox_proxy::{
     Action, FilterConfig, HostRule, HostType, Policy, Reason, RuleAction, RuleSet, TargetRule,
 };
@@ -210,12 +210,13 @@ async fn get(port: u16, path: &str) -> (u16, String) {
     }
 }
 
-/// 审计条目提取。
-fn audits(capture: &response::debug::testing::CaptureGuard) -> Vec<response::LogEvent> {
+/// 审计条目提取（从 LogEvent.message JSON 反序列化）。
+fn audits(capture: &response::debug::testing::CaptureGuard) -> Vec<response::audit::AuditLogEntry> {
     capture
         .events()
         .into_iter()
         .filter(|e| e.kind == LogKind::Audit)
+        .filter_map(|e| serde_json::from_str(&e.message).ok())
         .collect()
 }
 
@@ -228,10 +229,10 @@ async fn case_p1_baseline_blocked() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::BlacklistMatch);
-    assert_eq!(entry.url_path, "/blocked");
+    assert_eq!(entry.url_path(), "/blocked");
 }
 
 // P2 字母编码（%62='b'）→ 解码形式命中 deny → 403——**核心防绕过
@@ -244,11 +245,11 @@ async fn case_p2_letter_encoding_blocked() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::BlacklistMatch);
     // 审计记录原始 wire 串（客户端实际发送形态）。
-    assert_eq!(entry.url_path, "/%62locked");
+    assert_eq!(entry.url_path(), "/%62locked");
 }
 
 // P3 斜杠编码（%2F='/'）→ 解码形式命中前缀模式 /v1/* → 403。
@@ -276,10 +277,10 @@ async fn case_p4_double_encoding_forwarded_raw() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 1);
-    let entry = events[0].audit.as_ref().unwrap();
+    let entry = events[0];
     assert_eq!(entry.action, Action::Allow);
     assert_eq!(entry.reason, Reason::WhitelistMatch);
-    assert_eq!(entry.url_path, "/%2562locked");
+    assert_eq!(entry.url_path(), "/%2562locked");
 }
 
 // P5 非法 % 序列 / 非 UTF-8 解码 → 403 malformed_path（fail-closed）。
@@ -298,15 +299,14 @@ async fn case_p5_malformed_rejected() {
 
     let events = audits(&capture);
     assert_eq!(events.len(), 3, "三例均产出审计");
-    for e in &events {
-        let entry = e.audit.as_ref().unwrap();
+    for entry in &events {
         assert_eq!(entry.action, Action::Deny);
         assert_eq!(entry.reason, Reason::MalformedPath);
     }
     // 审计 url_path 记原始串（malformed 证据）。
     let paths: Vec<&str> = events
         .iter()
-        .map(|e| e.audit.as_ref().unwrap().url_path.as_str())
+        .map(|e| e.url_path())
         .collect();
     assert_eq!(paths, vec!["/%zz", "/path%", "/%E4%B8"]);
 }

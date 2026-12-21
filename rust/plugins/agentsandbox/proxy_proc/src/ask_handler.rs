@@ -18,7 +18,7 @@
 //! 决策）供集成测试断言；handler 返回的自由文本 reason 仅进运行日志，
 //! 审计条目 reason 统一为 `ask`（proxy 库语义）。
 
-use agentsandbox_proxy::ask::{ActionAskHandler, ActionAskRequest, ActionAskResponse, AskAction};
+use agentsandbox_proxy::{ActionAskHandler, ActionAskRequest, ActionAskResponse, AskAction};
 
 /// proxy_proc 内置 ask 决策 handler。
 pub struct ProcAskHandler {
@@ -61,8 +61,8 @@ fn parse_ask_action(raw: Option<&str>) -> anyhow::Result<AskAction> {
 impl ActionAskHandler for ProcAskHandler {
     async fn ask(&self, req: ActionAskRequest) -> ActionAskResponse {
         eprintln!(
-            "[INFO] proxy_proc: ask decision: domain={} method={} policy_key={} -> {:?}",
-            req.request.domain, req.request.method, req.policy_key, self.action
+            "[INFO] proxy_proc: ask decision: policy_key={} -> {:?}",
+            req.policy_key, self.action
         );
         ActionAskResponse {
             action: self.action,

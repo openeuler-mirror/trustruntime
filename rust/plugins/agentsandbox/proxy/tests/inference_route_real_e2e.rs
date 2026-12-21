@@ -29,7 +29,7 @@ use agentsandbox_inference::{init, ApiKeyAction, ApiKeyItem, ApiKeyRequest};
 use agentsandbox_proxy::config::global_config::Registry;
 use agentsandbox_proxy::init::serve;
 use agentsandbox_proxy::response::{self, LogKind};
-use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::config::cert::ContainerCertServices;
 use agentsandbox_proxy::{Action, CaCert, FilterConfig, InferenceRoute, Policy, Reason};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -112,8 +112,8 @@ fn client_roots() -> rustls::RootCertStore {
 
 fn target_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::config::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::config::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -253,8 +253,8 @@ async fn spawn_proxy(routes: Vec<InferenceRoute>, target_port: u16) -> u16 {
         cert_services,
     )));
     agentsandbox_proxy::forward::set_connector_override(Some(connector));
-    agentsandbox_proxy::config::global_config::set_inference_routes(routes, None);
-    agentsandbox_proxy::config::global_config::set_inference_router_override(None);
+    agentsandbox_proxy::config::inference::set_inference_routes(routes, None);
+    agentsandbox_proxy::forward::inference_uds::set_inference_router_override(None);
     agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
     agentsandbox_proxy::config::global_config::set_target_host_override(Some(
         "127.0.0.1".to_string(),
@@ -377,11 +377,17 @@ async fn inference_route_real_e2e_all() {
     );
 
     // ---- REAL-1 附：handle_inference 调试日志链（input/output/applied）----
+    // 调试日志 message 为 JSON {"message":"<文本>"}，解析后提取文本。
     let debug_events: Vec<String> = capture
         .events()
         .into_iter()
-        .filter(|e| e.kind == LogKind::Run && e.level == response::LogLevel::Debug)
-        .map(|e| e.message)
+        .filter(|e| e.kind == LogKind::Debug && e.level == response::LogLevel::Debug)
+        .map(|e| {
+            serde_json::from_str::<serde_json::Value>(&e.message)
+                .ok()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
+                .unwrap_or_default()
+        })
         .collect();
     let input = debug_events
         .iter()
@@ -435,11 +441,8 @@ async fn inference_route_real_e2e_all() {
         .events()
         .into_iter()
         .filter(|e| e.kind == LogKind::Audit)
-        .find(|e| {
-            e.audit
-                .as_ref()
-                .is_some_and(|a| a.action == Action::Deny && a.reason == Reason::InferenceRoute)
-        });
+        .filter_map(|e| serde_json::from_str::<response::audit::AuditLogEntry>(&e.message).ok())
+        .find(|a| a.action == Action::Deny && a.reason == Reason::InferenceRoute);
     assert!(deny.is_some(), "应存在 inference_route deny 审计");
 
     // ---- REAL-4：未命中路由列表的路径 → 不经推理路由（deny-all → 403）----

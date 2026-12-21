@@ -26,8 +26,8 @@ use std::time::Duration;
 use agentsandbox_proxy::config::global_config::Registry;
 use agentsandbox_proxy::init::serve;
 use agentsandbox_proxy::response::{self, LogKind};
-use agentsandbox_proxy::utils::cert::ContainerCertServices;
-use agentsandbox_proxy::utils::inference_uds::{
+use agentsandbox_proxy::config::cert::ContainerCertServices;
+use agentsandbox_proxy::forward::inference_uds::{
     UdsEnvelope, UdsModification, UdsRequest, UdsResponse, ROUTE_ENV_VAR,
 };
 use agentsandbox_proxy::{
@@ -76,8 +76,8 @@ fn client_roots() -> rustls::RootCertStore {
 
 fn target_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::config::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::config::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -369,11 +369,11 @@ async fn spawn_proxy(target_port: u16) -> (u16, response::debug::testing::Captur
         cert_services,
     )));
     agentsandbox_proxy::forward::set_connector_override(Some(connector));
-    agentsandbox_proxy::config::global_config::set_inference_routes(
+    agentsandbox_proxy::config::inference::set_inference_routes(
         vec![route(TEST_DOMAIN, "/v1/infer")],
         None,
     );
-    agentsandbox_proxy::config::global_config::set_inference_router_override(None);
+    agentsandbox_proxy::forward::inference_uds::set_inference_router_override(None);
     agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
     agentsandbox_proxy::config::global_config::set_target_host_override(Some(
         "127.0.0.1".to_string(),
@@ -382,11 +382,12 @@ async fn spawn_proxy(target_port: u16) -> (u16, response::debug::testing::Captur
     (port, capture)
 }
 
-fn audit_events(capture: &response::debug::testing::CaptureGuard) -> Vec<response::LogEvent> {
+fn audit_events(capture: &response::debug::testing::CaptureGuard) -> Vec<response::audit::AuditLogEntry> {
     capture
         .events()
         .into_iter()
         .filter(|e| e.kind == LogKind::Audit)
+        .filter_map(|e| serde_json::from_str(&e.message).ok())
         .collect()
 }
 
@@ -414,7 +415,7 @@ async fn case_env_absent_local_mock(server: &UdsServer, target_port: u16) {
     let audits = audit_events(&capture);
     assert_eq!(audits.len(), 1);
     assert_eq!(
-        audits[0].audit.as_ref().unwrap().reason,
+        audits[0].reason,
         Reason::InferenceRoute
     );
     assert_eq!(
@@ -452,9 +453,9 @@ async fn case_env_set_uds_forward(server: &UdsServer, target_port: u16) {
     assert_eq!(get("host"), TEST_DOMAIN);
     let audits = audit_events(&capture);
     assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0].audit.as_ref().unwrap().action, Action::Allow);
+    assert_eq!(audits[0].action, Action::Allow);
     assert_eq!(
-        audits[0].audit.as_ref().unwrap().reason,
+        audits[0].reason,
         Reason::InferenceRoute
     );
 }
@@ -486,7 +487,7 @@ async fn case_env_set_uds_modified(server: &UdsServer, target_port: u16) {
     assert_eq!(body, "POST|/v1/infer|rewritten|uds-rewritten-body");
     let audits = audit_events(&capture);
     assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0].audit.as_ref().unwrap().action, Action::Allow);
+    assert_eq!(audits[0].action, Action::Allow);
 }
 
 // 场景 3：env 设 + 服务 Block → 403 + 审计 deny + 目标零触达。
@@ -501,10 +502,10 @@ async fn case_env_set_uds_block(server: &UdsServer, target_port: u16) {
     assert_eq!(status, 403, "body = {body}");
     let audits = audit_events(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::InferenceRoute);
-    assert_eq!(entry.status_code, 0);
+    assert_eq!(entry.status_code(), 0);
 }
 
 // 场景 4：env 设但 socket 不可达 → fail-closed Block（403）。
@@ -518,7 +519,7 @@ async fn case_env_set_dead_path_fail_closed(target_port: u16) {
     assert_eq!(status, 403, "body = {body}");
     let audits = audit_events(&capture);
     assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0].audit.as_ref().unwrap().action, Action::Deny);
+    assert_eq!(audits[0].action, Action::Deny);
 }
 
 // 场景 4：env 已设 + msg_type=1（set_api_key UDS 通道，2026-09-17）：
@@ -577,7 +578,7 @@ async fn case_api_key_uds_and_local(server: &UdsServer) {
     })
     .expect("local api key set");
     assert_eq!(
-        agentsandbox_proxy::utils::inference_uds::stub_api_key_for("M1").as_deref(),
+        agentsandbox_proxy::forward::inference_uds::stub_api_key_for("M1").as_deref(),
         Some("k1"),
         "本地真实存储应可查（解密后明文）"
     );
@@ -590,7 +591,7 @@ async fn case_api_key_uds_and_local(server: &UdsServer) {
     })
     .expect("local api key delete");
     assert_eq!(
-        agentsandbox_proxy::utils::inference_uds::stub_api_key_for("M1"),
+        agentsandbox_proxy::forward::inference_uds::stub_api_key_for("M1"),
         None,
         "删除后本地存储应为空"
     );

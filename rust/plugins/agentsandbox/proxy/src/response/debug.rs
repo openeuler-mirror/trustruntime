@@ -15,16 +15,20 @@
 //! 运行日志 fire-and-forget：回调未注册/失败均丢弃，不影响业务流
 //! （审计路径的 fail-closed 语义见 [`super::audit`]）。
 
-use super::audit::LogLevel;
 use super::LogKind;
+use super::LogLevel;
 
 /// 输出运行日志（内部统一入口；fire-and-forget——回调未注册/失败均
 /// 丢弃，不影响业务流）。`pub`：运行日志宏在调用方 crate 展开，需经
 /// 公共路径 `$crate::response::debug::run` 可达（不视为契约面——语义化
 /// 入口为 [`debug`]/[`info`]/[`warn`]/[`error`] 四函数与对应宏）。
+///
+/// `message` 文本被包装为 JSON 对象 `{"message":"..."}`，与审计事件的
+/// JSON 形态一致——集成方回调统一输出 JSON 行。
 #[doc(hidden)]
 pub fn run(level: LogLevel, subsystem: &str, message: String) {
-    let _ = super::emit(LogKind::Run, level, subsystem, message, None);
+    let json = serde_json::json!({ "message": message }).to_string();
+    let _ = super::emit(LogKind::Debug, level, subsystem, json);
 }
 
 /// 输出 Debug 级运行日志。
@@ -77,7 +81,7 @@ macro_rules! log_run {
 #[macro_export]
 macro_rules! log_debug {
     ($subsys:expr, $($arg:tt)+) => {
-        $crate::log_run!($crate::response::audit::LogLevel::Debug, $subsys, $($arg)+)
+        $crate::log_run!($crate::response::LogLevel::Debug, $subsys, $($arg)+)
     };
 }
 
@@ -89,7 +93,7 @@ macro_rules! log_debug {
 #[macro_export]
 macro_rules! log_info {
     ($subsys:expr, $($arg:tt)+) => {
-        $crate::log_run!($crate::response::audit::LogLevel::Info, $subsys, $($arg)+)
+        $crate::log_run!($crate::response::LogLevel::Info, $subsys, $($arg)+)
     };
 }
 
@@ -101,7 +105,7 @@ macro_rules! log_info {
 #[macro_export]
 macro_rules! log_warn {
     ($subsys:expr, $($arg:tt)+) => {
-        $crate::log_run!($crate::response::audit::LogLevel::Warn, $subsys, $($arg)+)
+        $crate::log_run!($crate::response::LogLevel::Warn, $subsys, $($arg)+)
     };
 }
 
@@ -113,7 +117,7 @@ macro_rules! log_warn {
 #[macro_export]
 macro_rules! log_error {
     ($subsys:expr, $($arg:tt)+) => {
-        $crate::log_run!($crate::response::audit::LogLevel::Error, $subsys, $($arg)+)
+        $crate::log_run!($crate::response::LogLevel::Error, $subsys, $($arg)+)
     };
 }
 
@@ -127,7 +131,7 @@ macro_rules! log_error {
 pub mod testing {
     use std::sync::{Arc, Mutex};
 
-    use super::super::audit::LogEvent;
+    use super::super::LogEvent;
     use super::super::LogHandler;
 
     /// 捕获缝互斥锁（防并行测试交叉污染回调槽）。
