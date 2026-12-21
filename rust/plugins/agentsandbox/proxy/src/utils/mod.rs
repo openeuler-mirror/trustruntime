@@ -10,9 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
-//! 工具层（零外部模块依赖的叶子上具集合）。
+//! 工具层（零外部模块依赖的叶子工具集合）。
 
-pub mod cert;
 pub mod glob;
-pub mod inference_uds;
 pub mod lock;

@@ -25,14 +25,15 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 
 use crate::config::global_config;
-use crate::context::ConnContext;
+use crate::forward::context::ConnContext;
 use crate::forward::{
     connect_plain_tcp, connect_upstream_plain, relay_with_idle_timeout, AsyncReadWrite,
     TargetConnectError,
 };
+use crate::proto::http::{block_response, box_body, B};
 use crate::proto::TargetStream;
-use crate::response::audit::{allow_entry, audit_allow, audit_deny, deny_entry};
-use crate::response::{block_response, box_body, Reason, ReqMeta, B};
+use crate::response::audit::{audit, build_entry, ProtocolFields};
+use crate::response::{Action, Reason};
 
 /// Upgrade 请求判定（h1：GET + 非空 Upgrade 头——隧道分支判别器）。
 pub fn is_upgrade_request(req: &Request<Incoming>) -> bool {
@@ -81,15 +82,8 @@ pub async fn handle_upgrade(
         .map(|(n, v)| (n.clone(), v.clone()))
         .collect();
     let client_upgrade = hyper::upgrade::on(req);
-    let meta = ReqMeta {
-        policy_key: &policy_key,
-        domain: &domain,
-        method: &method,
-        uri: &uri,
-        target_ips: &target_ip_str,
-    };
-    let up_port = global_config::resolved_target_port(conn.plaintext, host_port);
-    let up_host = global_config::target_host(&domain).into_owned();
+    let up_port = host_port.unwrap_or(if conn.is_plaintext() { 80 } else { 443 });
+    let up_host = &domain.to_string();
 
     // 1. 目标连接（协议分流：TLS→rustls 流；明文→纯 TCP；K9 → 502）。
     let mut target = match connect_upgrade_target(&conn, &domain, host_port, timeout).await {
@@ -103,8 +97,15 @@ pub async fn handle_upgrade(
                 e.reason(),
                 policy_key
             );
-            let entry = deny_entry(&conn, &meta, e.reason(), rule_id);
-            return Ok(audit_deny(&entry, e.reason()));
+            let entry = build_entry(
+                &policy_key, Action::Deny, e.reason(),
+                None, target_ip_str.as_deref(), rule_id,
+                ProtocolFields::Http { domain: domain.to_string(), method: method.to_string(), url_path: uri.to_string(), status_code: 0, is_tls: !conn.is_plaintext() },
+            );
+            if let Err(audit_e) = crate::response::audit::audit(&entry) {
+                crate::log_error!("server", "audit delivery failed: {audit_e}");
+            }
+            return Ok(box_body(block_response(e.reason())));
         }
     };
 
@@ -140,10 +141,17 @@ pub async fn handle_upgrade(
     // 4. 审计（升级连接 status；先于 101 回传发起方——fail-closed；
     //    放过模式跳过——decrypt_enabled=false 的放过升级）。
     if audit {
-        if let Some(blocked) =
-            audit_allow(&allow_entry(&conn, &meta, reason, status, alert, rule_id))
-        {
-            return Ok(blocked);
+        let entry = build_entry(
+            &policy_key, if alert { Action::Alert } else { Action::Allow }, reason,
+            Some(&conn.peer.ip().to_string()), target_ip_str.as_deref(), rule_id,
+            ProtocolFields::Http { domain: domain.to_string(), method: method.to_string(), url_path: uri.to_string(), status_code: status, is_tls: !conn.is_plaintext() },
+        );
+        match crate::response::audit::audit(&entry) {
+            Ok(()) => {}
+            Err(e) => {
+                crate::log_error!("server", "audit delivery failed: {e}");
+                return Ok(box_body(block_response(Reason::LogWriteError)));
+            }
         }
     }
 
@@ -163,9 +171,9 @@ async fn connect_upgrade_target(
     host_port: Option<u16>,
     timeout: Duration,
 ) -> Result<TargetStream, TargetConnectError> {
-    if conn.plaintext {
-        let port = global_config::resolved_target_port(conn.plaintext, host_port);
-        let host = global_config::target_host(domain);
+    if conn.is_plaintext() {
+        let port = host_port.unwrap_or(if conn.is_plaintext() { 80 } else { 443 });
+        let host: String = domain.to_string();
         let tcp = match crate::config::upstream_env::upstream_http() {
             Some(upstream) => {
                 connect_upstream_plain(&upstream, host.as_ref(), port, timeout).await?
@@ -175,8 +183,8 @@ async fn connect_upgrade_target(
         Ok(TargetStream::Plain(tcp))
     } else {
         // TLS：端口优先级见 resolved_target_port。
-        let port = global_config::resolved_target_port(conn.plaintext, host_port);
-        let host = global_config::target_host(domain);
+        let port = host_port.unwrap_or(if conn.is_plaintext() { 80 } else { 443 });
+        let host: String = domain.to_string();
         let connector = crate::forward::production_connector();
         let tls = match crate::config::upstream_env::upstream_https() {
             Some(upstream) => {

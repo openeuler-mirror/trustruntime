@@ -18,6 +18,23 @@
 
 use serde::{Deserialize, Serialize};
 
+// ===== 错误类型 =====
+
+/// 过滤策略注入错误（K5）。
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// filter_config 结构非法（含三维通配模式不合法——空值/多星），保持
+    /// 旧策略（fail-closed）。
+    #[error("config_format_error")]
+    Format,
+    /// 无生效配置（remove 幂等语义，调用方可忽略）。
+    #[error("config_not_found")]
+    NotFound,
+}
+
+// ===== 数据结构 =====
+
 /// 默认策略：无规则匹配时的决策。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -27,7 +44,7 @@ pub enum Policy {
     /// 拒绝。
     Deny,
     /// 告警（2026-09-09）：黑白名单均未命中时——流量**放行** +
-    /// 审计条目标记告警（`AuditLogEntry::entry_type = Alert`）。
+    /// 审计条目标记告警（`Action::Alert`）。
     Alert,
     /// 询问（2026-12）：全部规则集未命中时——proxy 不立即决策，转而
     /// 调用集成方经 [`crate::config::global_config::register_ask_handler`]
@@ -175,7 +192,7 @@ impl FilterConfig {
 /// 保证；default_policy 取值由类型系统保证。
 pub fn validate_filter_config(
     fc: &FilterConfig,
-) -> Result<(), crate::config::global_config::ConfigError> {
+) -> Result<(), ConfigError> {
     for rs in &fc.rule_list {
         validate_ruleset(rs)?;
     }
@@ -183,9 +200,9 @@ pub fn validate_filter_config(
 }
 
 /// 单规则集校验（K10 规则逐条）。
-fn validate_ruleset(rs: &RuleSet) -> Result<(), crate::config::global_config::ConfigError> {
+fn validate_ruleset(rs: &RuleSet) -> Result<(), ConfigError> {
     if rs.name.is_empty() {
-        return Err(crate::config::global_config::ConfigError::Format);
+        return Err(ConfigError::Format);
     }
     // host 按类型校验（字段存在性 + 模式合法性）。
     let host_ok = match rs.host.host_type {
@@ -197,7 +214,7 @@ fn validate_ruleset(rs: &RuleSet) -> Result<(), crate::config::global_config::Co
             .is_some_and(is_valid_glob_pattern),
     };
     if !host_ok {
-        return Err(crate::config::global_config::ConfigError::Format);
+        return Err(ConfigError::Format);
     }
     // targetrules：method + path 均为合法 glob。
     if rs
@@ -205,7 +222,7 @@ fn validate_ruleset(rs: &RuleSet) -> Result<(), crate::config::global_config::Co
         .iter()
         .any(|t| !is_valid_glob_pattern(&t.method) || !is_valid_glob_pattern(&t.path))
     {
-        return Err(crate::config::global_config::ConfigError::Format);
+        return Err(ConfigError::Format);
     }
     // binaryrules：path 为合法 glob。
     if rs
@@ -213,7 +230,7 @@ fn validate_ruleset(rs: &RuleSet) -> Result<(), crate::config::global_config::Co
         .iter()
         .any(|b| !is_valid_glob_pattern(&b.path))
     {
-        return Err(crate::config::global_config::ConfigError::Format);
+        return Err(ConfigError::Format);
     }
     Ok(())
 }
@@ -250,7 +267,6 @@ fn is_valid_ip_pattern(pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::global_config::ConfigError;
 
     fn entry(binaryrules: u32) -> FilterConfig {
         let mk_ruleset = |binaryrules: u32| RuleSet {

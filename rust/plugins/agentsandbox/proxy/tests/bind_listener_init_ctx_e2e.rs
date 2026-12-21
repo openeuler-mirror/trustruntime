@@ -195,7 +195,7 @@ async fn stored_ctx_from_proxy_init_used_by_binding() {
     for k in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"] {
         std::env::remove_var(k);
     }
-    std::env::remove_var(agentsandbox_proxy::utils::inference_uds::ROUTE_ENV_VAR);
+    std::env::remove_var(agentsandbox_proxy::forward::inference_uds::ROUTE_ENV_VAR);
 
     let authorities: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let upstream_port = spawn_upstream_bridge(authorities.clone()).await;

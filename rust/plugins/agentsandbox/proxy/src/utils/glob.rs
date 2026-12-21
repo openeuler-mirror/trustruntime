@@ -70,7 +70,6 @@ pub(crate) fn glob_match(pattern: &str, text: &str, case_insensitive: bool) -> b
         .ok()
         .map(|g| g.compile_matcher())
     else {
-        crate::log_warn!("matcher", "glob build failed; pattern rejected");
         return false;
     };
     let hit = matcher.is_match(text);

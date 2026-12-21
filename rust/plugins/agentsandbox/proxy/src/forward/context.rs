@@ -1,11 +1,24 @@
 //! 共享运行上下文（连接级上下文 / 首字节回放 IO / hyper executor）。
 //!
-//! 零内部模块依赖：仅被 proto / init / response 层消费。
+//! 零内部模块依赖：被 proto / init 层消费。
 
 use std::net::SocketAddr;
 
-/// 每连接共享上下文（身份/SNI 按连接缓存——resolver 一次解析全连接
-/// 复用）。
+/// 协议上下文（按入口协议区分——不同协议的隧道内容属性不同）。
+#[derive(Clone)]
+pub enum ProtocolContext {
+    /// HTTP/HTTPS 协议上下文。
+    Http {
+        /// MITM 捕获的 SNI 域名（TLS 路径必有；明文路径为 None）。
+        sni: Option<String>,
+        /// 是否明文 HTTP 连接。
+        plaintext: bool,
+    },
+    /// SOCKS5 协议上下文。
+    Socks5,
+}
+
+/// 每连接共享上下文（身份/协议上下文按连接缓存）。
 #[derive(Clone)]
 pub struct ConnContext {
     /// 策略键（连接级 resolver 解析；未解析占位 "-"——下游查表 miss
@@ -14,15 +27,30 @@ pub struct ConnContext {
     /// 进程二进制路径（连接级 resolver 解析；None = 未解析——规则含
     /// binary 条件时 binary_not_found fail-closed）。
     pub binary_path: Option<String>,
-    /// MITM 捕获的 SNI 域名（TLS 路径必有；明文路径为 None——domain
-    /// 降级为请求级 Host 头，见 [`crate::proto::http::resolve_host`]）。
-    pub sni: Option<String>,
-    /// 是否明文 HTTP 连接（目标透传协议与端口依据：明文→TCP :80）。
-    pub plaintext: bool,
     /// 发起方对端地址。
     pub peer: SocketAddr,
-    /// 本地监听地址（ask 询问请求的 target 入参，2026-12）。
+    /// 本地监听地址。
     pub local: SocketAddr,
+    /// 协议上下文（HTTP/HTTPS/SOCKS5 各自的隧道内容属性）。
+    pub protocol: ProtocolContext,
+}
+
+impl ConnContext {
+    /// SNI 域名（仅 Http 协议上下文有效；其余返回 None）。
+    pub fn sni(&self) -> Option<&str> {
+        match &self.protocol {
+            ProtocolContext::Http { sni, .. } => sni.as_deref(),
+            ProtocolContext::Socks5 => None,
+        }
+    }
+
+    /// 是否明文连接（仅 Http 协议上下文有效；其余返回 false）。
+    pub fn is_plaintext(&self) -> bool {
+        match &self.protocol {
+            ProtocolContext::Http { plaintext, .. } => *plaintext,
+            ProtocolContext::Socks5 => false,
+        }
+    }
 }
 
 /// hyper executor（tokio 任务的薄包装）。

@@ -24,7 +24,7 @@ use std::net::SocketAddr;
 
 use tokio::net::TcpListener;
 
-use crate::config::global_config::{self, BindError};
+use crate::config::global_config;
 use crate::forward;
 use crate::proto::{self, SniffedProtocol};
 
@@ -51,6 +51,35 @@ pub enum ProxyInitError {
     InferenceInit,
 }
 
+/// 端口绑定错误（K6；2026-12 bind_listener 契约对齐——`bind_listener`
+/// 使用新变体，旧变体废弃保留）。
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum BindError {
+    /// 监听地址已被其他程序占用（bind_listener Fixed 模式失败回滚；
+    /// Range 模式跳过）。
+    #[error("addr_in_use")]
+    AddrInUse,
+    /// 监听地址不合法（结构校验失败 / IP 未配置 / bind 非 EADDRINUSE
+    /// io 错误 / tokio 注册失败），回滚已 bind 端口。
+    #[error("invalid_addr")]
+    InvalidAddr,
+    /// Range 模式范围内可用端口不足 `max_bind`，回滚已 bind 端口。
+    #[error("insufficient_ports")]
+    InsufficientPorts,
+    /// **废弃**（2026-12）：端口占用语义由 [`BindError::AddrInUse`] 承载
+    /// （`bind_listener` 契约错误码 `addr_in_use`）；保留仅为演进兼容。
+    #[deprecated(note = "use BindError::AddrInUse")]
+    #[error("port_in_use")]
+    PortInUse,
+    /// **废弃**（2026-12）：地址非法语义由 [`BindError::InvalidAddr`]
+    /// 承载（`bind_listener` 契约错误码 `invalid_addr`）；保留仅为
+    /// 演进兼容。
+    #[deprecated(note = "use BindError::InvalidAddr")]
+    #[error("invalid_port")]
+    InvalidPort,
+}
+
 /// 全局初始化标记（proxy_init 一次性）。
 static INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -60,7 +89,7 @@ static INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// [`bind_listener`]）。
 ///
 /// 职责（对齐参考实现）：
-/// - **推理库初始化**：消费 [`global_config::set_inference_routes`] 注入
+/// - **推理库初始化**：消费 [`crate::config::inference::set_inference_routes`] 注入
 ///   的 `router_config_dir`——`Some(dir)` → `init(dir)`；`None` → 内嵌
 ///   默认配置（`init_default`——api_keys 落状态目录）；失败返回
 ///   [`ProxyInitError::InferenceInit`]（guard 未消耗——修正后可重调）；
@@ -612,8 +641,8 @@ async fn serve_connection(tcp: tokio::net::TcpStream, peer: SocketAddr, local: S
         }
     }
     // TLS 两态分流（系统级开关——见函数文档）。
-    let syscfg = global_config::production_components().0.system_config();
-    if !syscfg.feature_config.decrypt_enabled {
+    let syscfg = global_config::production_components().system_config();
+    if !syscfg.feature.decrypt_enabled {
         proto::tls::serve_tls_bypass(tcp, peer, local, policy_key).await;
     } else {
         proto::tls::serve_tls(tcp, peer, local, policy_key, binary_path).await;
@@ -624,13 +653,13 @@ async fn serve_connection(tcp: tokio::net::TcpStream, peer: SocketAddr, local: S
 
 /// 推理路由真实库初始化（proxy_init 期，一次性 guard 之前）。
 ///
-/// 配置目录消费 [`global_config::set_inference_routes`] 注入的
+/// 配置目录消费 [`crate::config::inference::set_inference_routes`] 注入的
 /// `router_config_dir`：`Some(dir)` → `init(dir)`；`None` → 内嵌默认
 /// 配置（`init_default`）。失败仅运行日志记录错误类别（Display 不含
 /// 路径——日志安全），返回 [`ProxyInitError::InferenceInit`]；guard 未
 /// 消耗，修正配置后可重调。
 fn init_inference_router() -> Result<(), ProxyInitError> {
-    let dir = global_config::router_config_dir();
+    let dir = crate::config::inference::router_config_dir();
     let result = match dir.as_deref() {
         Some(dir) => agentsandbox_inference::init(dir),
         None => agentsandbox_inference::init_default(),
@@ -649,43 +678,41 @@ mod tests {
     // Audit(0)（2026-09-09 default_policy=alert 场景）。
     #[test]
     fn audit_entry_type_assembly() {
-        use crate::context::ConnContext;
-        use crate::response::audit::AuditEntryType;
-        use crate::response::audit::{allow_entry, deny_entry};
-        use crate::response::{Action, Reason, ReqMeta};
+        use crate::forward::context::ConnContext;
+        use crate::response::audit::{build_entry, ProtocolFields};
+        use crate::response::{Action, Reason};
 
         let conn = ConnContext {
             policy_key: "c-test".to_string(),
             binary_path: None,
-            sni: Some("a.com".to_string()),
-            plaintext: false,
+            protocol: crate::forward::context::ProtocolContext::Http { sni: Some("a.com".to_string()), plaintext: false },
             peer: "127.0.0.1:9000".parse().unwrap(),
             local: "127.0.0.1:19443".parse().unwrap(),
         };
-        let method = http::Method::GET;
-        let uri: http::Uri = "/x".parse().unwrap();
-        let meta = ReqMeta {
-            policy_key: "c-test",
-            domain: "a.com",
-            method: &method,
-            uri: &uri,
-            target_ips: &None,
-        };
 
-        // alert 标记 → type=Alert + action=allow。
-        let entry = allow_entry(&conn, &meta, Reason::DefaultPolicy, 200, true, None);
-        assert_eq!(entry.entry_type, AuditEntryType::Alert);
-        assert_eq!(entry.action, Action::Allow);
+        // alert 标记 → Action::Alert + reason=default_policy。
+        let entry = build_entry(
+            &conn.policy_key, Action::Alert, Reason::DefaultPolicy,
+            Some(&conn.peer.ip().to_string()), None, None,
+            ProtocolFields::Http { domain: "a.com".to_string(), method: "GET".to_string(), url_path: "/x".to_string(), status_code: 200, is_tls: true },
+        );
+        assert_eq!(entry.action, Action::Alert);
         assert_eq!(entry.reason, Reason::DefaultPolicy);
-        assert_eq!(entry.status_code, 200);
 
-        // 常规 allow → type=Audit。
-        let entry = allow_entry(&conn, &meta, Reason::WhitelistMatch, 200, false, None);
-        assert_eq!(entry.entry_type, AuditEntryType::Audit);
+        // 常规 allow → Action::Allow。
+        let entry = build_entry(
+            &conn.policy_key, Action::Allow, Reason::WhitelistMatch,
+            Some(&conn.peer.ip().to_string()), None, None,
+            ProtocolFields::Http { domain: "a.com".to_string(), method: "GET".to_string(), url_path: "/x".to_string(), status_code: 200, is_tls: true },
+        );
+        assert_eq!(entry.action, Action::Allow);
 
-        // deny 路径恒 Audit。
-        let entry = deny_entry(&conn, &meta, Reason::BlacklistMatch, None);
-        assert_eq!(entry.entry_type, AuditEntryType::Audit);
+        // deny 路径恒 Deny。
+        let entry = build_entry(
+            &conn.policy_key, Action::Deny, Reason::BlacklistMatch,
+            None, None, None,
+            ProtocolFields::Http { domain: "a.com".to_string(), method: "GET".to_string(), url_path: "/x".to_string(), status_code: 0, is_tls: true },
+        );
         assert_eq!(entry.action, Action::Deny);
     }
 }

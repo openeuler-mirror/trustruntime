@@ -131,6 +131,7 @@ name = "agentsandbox-proxy-proc"
 version = "0.1.0"
 dependencies = [
  "agentsandbox-config",
+ "agentsandbox-inference",
  "agentsandbox-log",
  "agentsandbox-proxy",
  "agentsandbox-security",

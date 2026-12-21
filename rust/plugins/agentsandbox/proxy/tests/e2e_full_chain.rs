@@ -25,11 +25,10 @@ use std::time::Duration;
 use agentsandbox_proxy::config::global_config::Registry;
 use agentsandbox_proxy::init::serve;
 use agentsandbox_proxy::response::{self, LogKind};
-use agentsandbox_proxy::utils::cert::ContainerCertServices;
+use agentsandbox_proxy::config::cert::ContainerCertServices;
 use agentsandbox_proxy::CaCert;
 use agentsandbox_proxy::{
     Action, FilterConfig, HostRule, HostType, Policy, Reason, RuleAction, RuleSet, TargetRule,
-    SCENARIO_LIB,
 };
 use common::{refused_target_port, TestPki, TEST_DOMAIN};
 
@@ -93,7 +92,7 @@ async fn setup(
         )
         .unwrap();
     // parse_ca 预检（材料有效性——与生产 validator 行为一致性锚点）。
-    let _ = agentsandbox_proxy::utils::cert::parse_ca(&ca_cert_pem, &ca_key_pem).is_ok();
+    let _ = agentsandbox_proxy::config::cert::parse_ca(&ca_cert_pem, &ca_key_pem).is_ok();
     // registry 侧同步持有（inject_ca 经 validator 校验 + CaMaterial 记账）。
     registry
         .set_filter_config("c-test", fc(whitelist_domain))
@@ -119,6 +118,16 @@ async fn setup(
     tokio::spawn(serve(listener));
     let _ = pki;
     (port, registry, capture)
+}
+
+/// 审计条目提取（从 LogEvent.message JSON 反序列化）。
+fn audit_entries(capture: &response::debug::testing::CaptureGuard) -> Vec<response::audit::AuditLogEntry> {
+    capture
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == LogKind::Audit)
+        .filter_map(|e| serde_json::from_str(&e.message).ok())
+        .collect()
 }
 
 /// 测试 CA 材料（进程内单份——客户端信任锚与服务端供证必须同一 CA）。
@@ -159,8 +168,8 @@ async fn tls_client(
 /// 以 e2e CA 为目标域名签发证书的 TLS acceptor（connector 信任锚一致性）。
 fn e2e_ca_target_acceptor(domain: &str) -> tokio_rustls::TlsAcceptor {
     let (ca_pem, key_pem) = test_ca_material();
-    let parsed = agentsandbox_proxy::utils::cert::parse_ca(&ca_pem, &key_pem).unwrap();
-    let issued = agentsandbox_proxy::utils::cert::CertIssuer::new(parsed)
+    let parsed = agentsandbox_proxy::config::cert::parse_ca(&ca_pem, &key_pem).unwrap();
+    let issued = agentsandbox_proxy::config::cert::CertIssuer::new(parsed)
         .issue(domain)
         .unwrap();
     let config = rustls::ServerConfig::builder()
@@ -240,18 +249,13 @@ async fn case_e2e_deny_returns_403() {
     let (status, body) = send_request(&mut io, "GET", "/v1/chat").await;
     assert_eq!(status, 403, "body = {body}");
     // 审计：deny + default_policy。
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::DefaultPolicy);
-    assert_eq!(entry.status_code, 0);
-    assert_eq!(entry.domain, TEST_DOMAIN);
-    assert_eq!(entry.scenario, SCENARIO_LIB);
+    assert_eq!(entry.status_code(), 0);
+    assert_eq!(entry.domain(), TEST_DOMAIN);
     // 默认策略决策（无规则命中）——审计不携带 rule_id。
     assert_eq!(entry.rule_id, None);
 }
@@ -266,13 +270,9 @@ async fn case_e2e_target_failure_returns_502() {
     // → 502 + 审计 deny（目标三类错误之一）。
     let (status, _body) = send_request(&mut io, "GET", "/v1/chat").await;
     assert_eq!(status, 502);
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Deny);
     assert!(
         matches!(
@@ -282,7 +282,7 @@ async fn case_e2e_target_failure_returns_502() {
         "reason = {:?}",
         entry.reason
     );
-    assert_eq!(entry.status_code, 0);
+    assert_eq!(entry.status_code(), 0);
     // 规则命中（WhitelistMatch）后的目标失败——rule_id 经 forward_request
     // 透传至 deny 条目。
     assert_eq!(entry.rule_id.as_deref(), Some("e2e-allow-rule"));
@@ -318,14 +318,10 @@ async fn case_e2e_config_missing_returns_503() {
     let mut io = tls_client(port, &roots).await;
     let (status, _body) = send_request(&mut io, "GET", "/x").await;
     assert_eq!(status, 503);
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 1);
     assert_eq!(
-        audits[0].audit.as_ref().unwrap().reason,
+        audits[0].reason,
         Reason::ConfigNotFound
     );
 }
@@ -354,18 +350,14 @@ async fn case_e2e_keepalive_per_request_evaluation() {
         let (status, _) = send_request(&mut io, "GET", "/b").await;
         assert_eq!(status, 502, "热更新后应走 allow→目标失败路径");
     }
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 2);
     assert_eq!(
-        audits[0].audit.as_ref().unwrap().reason,
+        audits[0].reason,
         Reason::DefaultPolicy
     );
     assert!(matches!(
-        audits[1].audit.as_ref().unwrap().reason,
+        audits[1].reason,
         Reason::TargetTlsError | Reason::ConnectionRefused | Reason::ConnectionTimeout
     ));
 }
@@ -426,18 +418,13 @@ async fn case_e2e_ipv6_listener_full_chain() {
     let mut io = connector.connect(name, tcp).await.unwrap();
     let (status, _) = send_request(&mut io, "GET", "/v6").await;
     assert_eq!(status, 403);
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 1);
 }
 
 // E2E-7：本地 fake 目标 allow 全链（真实 status_code——Q6 修复锁定）。
 // 目标地址经 DNS 指向本地不可行（SNI 域名固定）——以 custom target_host
 // 注入形态验证：此用例直接驱动 forward_request 级验证过于复杂，改为经
-// 全局运行态的目标端口覆盖注入缝（见 config::global_config::set_target_port_override）。
 async fn case_e2e_allow_forwards_with_real_status_code() {
     // fake 目标（本地 TLS h1 echo；e2e CA 证书——connector 信任锚一致）。
     let target_port = {
@@ -495,8 +482,6 @@ async fn case_e2e_allow_forwards_with_real_status_code() {
         Duration::from_secs(5),
     ));
     common::inject_runtime(registry, cert_services, connector);
-    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
-    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
         "127.0.0.1".to_string(),
     ));
     tokio::spawn(serve(listener));
@@ -507,15 +492,11 @@ async fn case_e2e_allow_forwards_with_real_status_code() {
     assert_eq!(status, 200, "body = {body}");
     assert_eq!(body, "target-response");
     // 审计：allow + 真实 status_code（Q6 修复锁定）。
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Allow);
-    assert_eq!(entry.status_code, 200, "真实目标响应码");
+    assert_eq!(entry.status_code(), 200, "真实目标响应码");
     assert_eq!(entry.reason, Reason::WhitelistMatch);
     // 规则命中 allow——审计条目携带命中规则集的 rule_id。
     assert_eq!(entry.rule_id.as_deref(), Some("e2e-allow-rule"));
@@ -548,8 +529,6 @@ async fn case_e2e_target_refused_maps_502() {
         Duration::from_secs(5),
     ));
     common::inject_runtime(registry, cert_services, connector);
-    agentsandbox_proxy::config::global_config::set_target_port_override(Some(refused_port));
-    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
         "127.0.0.1".to_string(),
     ));
     tokio::spawn(serve(listener));
@@ -558,13 +537,9 @@ async fn case_e2e_target_refused_maps_502() {
     let mut io = tls_client(port, &roots).await;
     let (status, _) = send_request(&mut io, "GET", "/x").await;
     assert_eq!(status, 502);
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(
-        audits[0].audit.as_ref().unwrap().reason,
+        audits[0].reason,
         Reason::ConnectionRefused
     );
 }
@@ -630,8 +605,6 @@ async fn case_e2e_upgrade_tunnel_bidirectional() {
         Duration::from_secs(5),
     ));
     common::inject_runtime(registry, cert_services, connector);
-    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
-    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
         "127.0.0.1".to_string(),
     ));
     tokio::spawn(serve(listener));
@@ -671,15 +644,11 @@ async fn case_e2e_upgrade_tunnel_bidirectional() {
     io.read_exact(&mut echoed2).await.unwrap();
     assert_eq!(echoed2, payload2);
     // 审计：allow + status 101。
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Allow);
-    assert_eq!(entry.status_code, 101);
+    assert_eq!(entry.status_code(), 101);
 }
 
 // ===== 明文 HTTP 路径（首字节嗅探，2026-09-01 方案 B）=====
@@ -776,17 +745,13 @@ async fn case_e2e10_plain_deny_403() {
         .unwrap();
     let (status, body) = plain_request(&mut io, TEST_DOMAIN, "GET /v1/chat").await;
     assert_eq!(status, 403, "body = {body}");
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Deny);
     assert_eq!(entry.reason, Reason::DefaultPolicy);
-    assert_eq!(entry.domain, TEST_DOMAIN, "domain=Host 头值");
-    assert_eq!(entry.status_code, 0);
+    assert_eq!(entry.domain(), TEST_DOMAIN, "domain=Host 头值");
+    assert_eq!(entry.status_code(), 0);
 }
 
 // E2E-11：明文 allow 转发（HTTP→HTTP 本地 fake 目标 :80）→ 200 +
@@ -834,8 +799,6 @@ async fn case_e2e11_plain_allow_forwards() {
         Duration::from_secs(5),
     ));
     common::inject_runtime(registry, cert_services, connector);
-    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
-    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
         "127.0.0.1".to_string(),
     ));
     tokio::spawn(serve(listener));
@@ -848,16 +811,12 @@ async fn case_e2e11_plain_allow_forwards() {
         plain_request(&mut io, &format!("{TEST_DOMAIN}:8080"), "GET /v1/chat").await;
     assert_eq!(status, 200, "body = {body}");
     assert_eq!(body, "plain-target-response");
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Allow);
-    assert_eq!(entry.status_code, 200, "真实 status_code");
-    assert_eq!(entry.domain, TEST_DOMAIN, "Host 剥端口");
+    assert_eq!(entry.status_code(), 200, "真实 status_code");
+    assert_eq!(entry.domain(), TEST_DOMAIN, "Host 剥端口");
 }
 
 // E2E-12：明文无 Host（HTTP/1.0 形态）→ 503 + 审计 config_not_found（决策 2）。
@@ -870,14 +829,10 @@ async fn case_e2e12_plain_no_host_503() {
     io.write_all(b"GET /x HTTP/1.0\r\n\r\n").await.unwrap();
     let (status, _body) = read_h1_response(&mut io).await;
     assert_eq!(status, 503);
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 1);
     assert_eq!(
-        audits[0].audit.as_ref().unwrap().reason,
+        audits[0].reason,
         Reason::ConfigNotFound
     );
 }
@@ -949,8 +904,6 @@ async fn case_e2e14_plain_upgrade_tunnel() {
         Duration::from_secs(5),
     ));
     common::inject_runtime(registry, cert_services, connector);
-    agentsandbox_proxy::config::global_config::set_target_port_override(Some(target_port));
-    agentsandbox_proxy::config::global_config::set_target_host_override(Some(
         "127.0.0.1".to_string(),
     ));
     tokio::spawn(serve(listener));
@@ -988,16 +941,12 @@ async fn case_e2e14_plain_upgrade_tunnel() {
     io.read_exact(&mut echoed2).await.unwrap();
     assert_eq!(echoed2, payload2);
     // 审计：allow + status 101 + domain=Host。
-    let audits: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| e.kind == LogKind::Audit)
-        .collect();
+    let audits = audit_entries(&capture);
     assert_eq!(audits.len(), 1);
-    let entry = audits[0].audit.as_ref().unwrap();
+    let entry = audits[0];
     assert_eq!(entry.action, Action::Allow);
-    assert_eq!(entry.status_code, 101);
-    assert_eq!(entry.domain, TEST_DOMAIN);
+    assert_eq!(entry.status_code(), 101);
+    assert_eq!(entry.domain(), TEST_DOMAIN);
 }
 
 // E2E-15：CA 未注入——明文照常服务（决策 3），TLS 被拒。

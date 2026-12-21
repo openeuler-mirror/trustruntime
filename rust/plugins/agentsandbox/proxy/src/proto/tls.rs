@@ -61,11 +61,11 @@ use rustls::ServerConfig;
 use tokio::net::TcpStream;
 
 use crate::config::global_config;
-use crate::context::ConnContext;
+use crate::forward::context::ConnContext;
 use crate::forward::{
     connect_plain_tcp, connect_upstream_plain, relay_with_idle_timeout, TargetConnectError,
 };
-use crate::utils::cert::{CertService, IssuedCert};
+use crate::config::cert::{CertService, IssuedCert};
 
 /// 每连接 TLS 终止结果（握手成功后的上下文）。
 pub struct MitmHandshake {
@@ -82,7 +82,7 @@ pub struct MitmHandshake {
 /// 存入 `captured_sni`，并返回该域名的动态证书链。无 SNI → 返回 None
 ///（rustls 拒绝握手——config_not_found 语义）。
 pub struct SniResolvingCert {
-    service: Arc<CertService>,
+    service: &'static crate::config::cert::CertService,
     captured_sni: Mutex<Option<String>>,
 }
 
@@ -96,7 +96,7 @@ impl std::fmt::Debug for SniResolvingCert {
 
 impl SniResolvingCert {
     /// 构造（service：证书服务——CA 持有 + LRU 缓存 + 签发）。
-    pub fn new(service: Arc<CertService>) -> Self {
+    pub fn new(service: &'static crate::config::cert::CertService) -> Self {
         Self {
             service,
             captured_sni: Mutex::new(None),
@@ -203,8 +203,7 @@ pub async fn serve_tls(
 ) {
     // 前置：该容器 CA 未设置 → TLS 流量 fail-closed（ca_error——TLS 未
     // 建立，无 HTTP 响应可发，仅日志关连接）。
-    let (_, cert_services) = global_config::production_components();
-    if cert_services.service_for(&policy_key).is_none() {
+    if !crate::config::cert::has_ca() {
         crate::log_error!(
             "server",
             "connection rejected: ca_error (policy_key={policy_key})"
@@ -242,8 +241,7 @@ pub async fn serve_tls_bypass(
     let conn = ConnContext {
         policy_key,
         binary_path: None,
-        sni: Some(sni.clone()),
-        plaintext: false,
+        protocol: crate::forward::context::ProtocolContext::Http { sni: Some(sni.clone()), plaintext: false },
         peer,
         local,
     };
@@ -271,8 +269,8 @@ async fn tls_blind_outbound(
     host_port: Option<u16>,
     timeout: Duration,
 ) -> Result<TcpStream, TargetConnectError> {
-    let port = global_config::resolved_target_port(conn.plaintext, host_port);
-    let host = global_config::target_host(domain);
+    let port = host_port.unwrap_or(if conn.is_plaintext() { 80 } else { 443 });
+    let host: String = domain.to_string();
     match crate::config::upstream_env::upstream_https() {
         Some(upstream) => connect_upstream_plain(&upstream, host.as_ref(), port, timeout).await,
         None => connect_plain_tcp(host.as_ref(), port, timeout).await,
@@ -401,7 +399,8 @@ mod tests {
     // 此处锁定 resolver 空槽语义。）
     #[test]
     fn captured_sni_initially_none() {
-        let service = Arc::new(CertService::new(8));
+        static SERVICE: std::sync::OnceLock<CertService> = std::sync::OnceLock::new();
+        let service = SERVICE.get_or_init(|| CertService::new(8));
         let resolver = SniResolvingCert::new(service);
         assert_eq!(resolver.captured_sni(), None);
     }
@@ -412,7 +411,7 @@ mod tests {
         let service = CertService::new(8);
         assert_eq!(precheck_ca(&service), Err(MitmError::CaMissing));
         let (cert_pem, key_pem) = test_ca_pem();
-        let ca = crate::utils::cert::parse_ca(&cert_pem, &key_pem).unwrap();
+        let ca = crate::config::cert::parse_ca(&cert_pem, &key_pem).unwrap();
         service.set_ca(ca);
         assert_eq!(precheck_ca(&service), Ok(()));
     }

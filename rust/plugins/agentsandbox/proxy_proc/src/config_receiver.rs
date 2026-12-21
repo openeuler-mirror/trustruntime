@@ -129,10 +129,10 @@ fn handle_refresh_policy(msg: &ManagementMessage) -> ManagementResponse {
     };
     let policy_key = payload.policy_key.as_key();
     if let Some(ca) = CA_MATERIAL.get() {
-        if let Err(e) = set_ca(&policy_key, ca.clone()) {
+        if let Err(e) = set_ca(&ca.cert_pem, &ca.key_pem) {
             eprintln!(
-                "[WARN] proxy_proc: set_ca failed for {}: {:?}",
-                policy_key, e
+                "[WARN] proxy_proc: set_ca failed: {:?}",
+                e
             );
         }
     }
@@ -193,7 +193,7 @@ fn handle_remove_container(msg: &ManagementMessage) -> ManagementResponse {
 /// set_api_key handler（2026-09-17）：payload → ApiKeyRequest → facade
 /// set_api_key（env 双模式：UDS msg_type=1 / 本地打桩存储）。
 fn handle_set_api_key(msg: &ManagementMessage) -> ManagementResponse {
-    let payload: agentsandbox_proxy::ApiKeyRequest =
+    let payload: agentsandbox_inference::ApiKeyRequest =
         match serde_json::from_value(msg.payload.clone()) {
             Ok(p) => p,
             Err(e) => {

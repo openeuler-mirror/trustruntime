@@ -203,19 +203,20 @@ async fn multiport_routes_each_port_to_its_policy_key() {
         .events()
         .into_iter()
         .filter(|e| e.kind == LogKind::Audit)
+        .filter_map(|e| serde_json::from_str::<response::audit::AuditLogEntry>(&e.message).ok())
         .collect();
     assert_eq!(audits.len(), 2, "每端口一条审计");
     let entry_of = |key: &str| {
         audits
             .iter()
-            .find(|e| e.audit.as_ref().is_some_and(|a| a.policy_key == key))
-            .and_then(|e| e.audit.clone())
+            .find(|a| a.policy_key == key)
+            .cloned()
             .unwrap_or_else(|| panic!("缺 {key} 审计条目"))
     };
     let allow_entry = entry_of("c-allow");
     let deny_entry = entry_of("c-deny");
     assert_eq!(allow_entry.action, Action::Allow);
-    assert_eq!(allow_entry.status_code, 200, "审计携带真实目标状态码");
+    assert_eq!(allow_entry.status_code(), 200, "审计携带真实目标状态码");
     assert_eq!(deny_entry.action, Action::Deny);
 }
 

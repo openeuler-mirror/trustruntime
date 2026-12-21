@@ -38,6 +38,7 @@
 
 use std::io::{BufReader, Read as _, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentsandbox_inference::{
@@ -294,16 +295,9 @@ pub fn uds_api_key(path: &str, req: &agentsandbox_inference::ApiKeyRequest) -> O
     Some(())
 }
 
-/// 打桩存储查询转发（测试观测缝——facade `set_api_key` 本地模式消费的
-/// 同一存储；真实外部库落地后随存储替换移除）。
-#[doc(hidden)]
-pub fn stub_api_key_for(model_id: &str) -> Option<String> {
-    agentsandbox_inference::api_key_for(model_id)
-}
-
 // ===== 分发器 =====
 
-/// 双模式分发 router（[`crate::config::global_config::production_inference_router`] 默认装配）。
+/// 双模式分发 router（`production_inference_router` 默认装配）。
 ///
 /// 每请求读 env（运行时可切换）：`HISEC_ROUT_PORT` 非空 → UDS 远程
 /// 裁决（失败 fail-closed Block）；否则本地直调注入的 router。
@@ -341,6 +335,63 @@ impl InferenceRouter for UdsRouteDispatcher {
                 self.local.route(req)
             }
         }
+    }
+}
+
+// ===== 推理路由器单例与 API key 管理（业务流程）=====
+
+/// 推理路由器覆盖（测试注入用）。
+static ROUTER_OVERRIDE: std::sync::RwLock<Option<Arc<dyn agentsandbox_inference::InferenceRouter>>> =
+    std::sync::RwLock::new(None);
+
+/// 设置推理路由器覆盖（测试注入用）。
+pub fn set_inference_router_override(router: Option<Arc<dyn agentsandbox_inference::InferenceRouter>>) {
+    *crate::utils::lock::recovered(ROUTER_OVERRIDE.write(), "router_override") = router;
+}
+
+/// 取推理路由器单例（覆盖优先；默认装配 UdsRouteDispatcher）。
+pub fn production_inference_router() -> Arc<dyn agentsandbox_inference::InferenceRouter> {
+    if let Some(r) = crate::utils::lock::recovered(ROUTER_OVERRIDE.read(), "router_override").as_ref() {
+        return r.clone();
+    }
+    static ROUTER: std::sync::OnceLock<Arc<dyn agentsandbox_inference::InferenceRouter>> = std::sync::OnceLock::new();
+    ROUTER
+        .get_or_init(|| {
+            Arc::new(UdsRouteDispatcher::new(
+                agentsandbox_inference::default_router(),
+            ))
+        })
+        .clone()
+}
+
+/// 设置/删除推理服务的 API key。
+pub fn set_api_key(
+    req: agentsandbox_inference::ApiKeyRequest,
+) -> Result<(), agentsandbox_inference::ApiKeyError> {
+    if !req.items.is_empty() {
+        for item in &req.items {
+            match req.action {
+                agentsandbox_inference::ApiKeyAction::Set => {
+                    if item.model_id.is_empty() || item.api_key.is_empty() {
+                        return Err(agentsandbox_inference::ApiKeyError::Invalid);
+                    }
+                }
+                agentsandbox_inference::ApiKeyAction::Delete => {
+                    if item.model_id.is_empty() {
+                        return Err(agentsandbox_inference::ApiKeyError::Invalid);
+                    }
+                }
+            }
+        }
+    }
+    let path = std::env::var_os(ROUTE_ENV_VAR).filter(|v| !v.is_empty());
+    match path {
+        Some(path) => {
+            let path = path.to_string_lossy().into_owned();
+            uds_api_key(&path, &req)
+                .ok_or(agentsandbox_inference::ApiKeyError::Delivery)
+        }
+        None => agentsandbox_inference::apply_api_key(&req),
     }
 }
 
