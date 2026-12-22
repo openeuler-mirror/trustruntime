@@ -111,7 +111,7 @@ use agentsandbox_proxy::MatchedDimension;
 // AskAction serde 形态。
 #[test]
 fn ask_action_serde() {
-    use agentsandbox_proxy::{AskAction, ActionAskResponse};
+    use agentsandbox_proxy::{ActionAskResponse, AskAction};
 
     let resp = ActionAskResponse {
         action: AskAction::Allow,

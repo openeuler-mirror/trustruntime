@@ -17,7 +17,6 @@ pub mod define;
 pub mod matcher;
 
 pub use define::{validate_filter_config, ConfigError, FilterConfig};
-pub use matcher::{evaluate, evaluate_host_only};
 
 // ===== 运行态 API（配置管理面）=====
 

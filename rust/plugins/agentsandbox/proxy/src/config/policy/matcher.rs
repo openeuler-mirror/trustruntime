@@ -34,12 +34,11 @@
 //! - **target_ip（2026-09-09）**：CIDR 网段或精确 IP（IPv4/IPv6）；
 //!   求值输入 = 请求域名经 DNS 预解析的全部 IP——**任一命中即命中**
 //!   （deny 保守：CDN 多 IP 任一在黑名单则拒）；未声明全匹配；
-//! - **target_port（2026-09-09）**：精确或范围（含两端）；求值输入：
-//!   明文 = Host 头端口（无则 80）、TLS = 443；未声明全匹配。
+//!   （port 维度为 wire 契约预留字段——匹配不消费，见 define.rs）。
 //!
 //! 条件 `None`（维度未声明，等同 "*"）全匹配；条目命中 = 全部已声明维度
 //! 匹配通过（AND 短路由求值遍历按固定维度序
-//! domain→method→uri→binary→target_ip→target_port 执行，D3）。新维度
+//! domain→method→uri→binary→target_ip 执行，D3）。新维度
 //! （header 等）经新增 [`DimensionMatcher`] 实现扩展，不改求值遍历（D1）。
 //!
 //! # 求值算法（链式——首个**规则**命中即决策）
@@ -92,11 +91,9 @@ pub struct RequestMeta<'a> {
     /// binary 二进制路径（resolver 连接级解析 Some / 未解析 None）。
     pub binary_path: Option<&'a str>,
     /// 目标 IP 集（请求域名经 DNS 预解析的全部 IP；空切片 = 未解析
-    /// ——含 IP 条目的未解析拒绝在服务管道前置收敛为
+    /// ——含 IP 条件的未解析拒绝在服务管道前置收敛为
     /// dns_resolve_error，不进入匹配）。
     pub target_ips: &'a [std::net::IpAddr],
-    /// 目标端口（明文 = Host 头端口缺省 80；TLS = 443）。
-    pub target_port: u16,
 }
 
 /// 单星 glob 匹配（大小写敏感——binaryrules 路径匹配用；语义同
@@ -322,8 +319,7 @@ static TARGET_IP: IpMatcher = IpMatcher;
 /// 内部剥离）；`url_path_norm` 为 `url_path` 的百分号全解码形式
 ///（[`crate::proto::http::normalize_path`]，2026-11 百分号编码防绕过
 /// ——uri 维度两形式匹配；无编码请求两形式相同）；`target_ips` 为 DNS
-/// 预解析结果（仅 host.type=ip 规则集消费）；`target_port` 当前不参与
-/// 匹配（port 预留）。
+/// 预解析结果（仅 host.type=ip 规则集消费）。
 #[allow(clippy::too_many_arguments)] // K3 契约平铺签名（维度演进追加）。
 pub fn evaluate(
     group_id: &str,
@@ -333,12 +329,10 @@ pub fn evaluate(
     url_path_norm: &str,
     binary_path: Option<&str>,
     target_ips: &[std::net::IpAddr],
-    target_port: u16,
     fc: &FilterConfig,
 ) -> Decision {
     // group_id 不参与匹配（契约锚点；防未使用告警的显式标记）。
     let _ = group_id;
-    let _ = target_port; // port 预留——不参与匹配。
     let req = RequestMeta {
         domain,
         method,
@@ -346,7 +340,6 @@ pub fn evaluate(
         url_path_norm,
         binary_path,
         target_ips,
-        target_port,
     };
 
     for rs in &fc.rule_list {
@@ -519,7 +512,6 @@ pub fn evaluate_host_only(
             url_path_norm: "",
             binary_path: None,
             target_ips,
-            target_port: 0, // port 预留不参与。
         };
         if !ruleset_matches(&req, rs) {
             crate::log_debug!(
@@ -686,7 +678,7 @@ mod tests {
     }
 
     fn eval(domain: &str, method: &str, path: &str, fc: &FilterConfig) -> Decision {
-        evaluate("g", domain, method, path, path, None, &[], 443, fc)
+        evaluate("g", domain, method, path, path, None, &[], fc)
     }
 
     fn req<'a>(
@@ -703,12 +695,11 @@ mod tests {
             url_path_norm: url_path,
             binary_path: binary,
             target_ips: &[],
-            target_port: 443,
         }
     }
 
-    /// 指定目标 IP 集/端口的请求元数据（IP/端口维度测试辅助）。
-    fn req_net<'a>(ips: &'a [std::net::IpAddr], port: u16) -> RequestMeta<'a> {
+    /// 指定目标 IP 集的请求元数据（IP 维度测试辅助）。
+    fn req_net<'a>(ips: &'a [std::net::IpAddr]) -> RequestMeta<'a> {
         RequestMeta {
             domain: "a.com",
             method: "GET",
@@ -716,7 +707,6 @@ mod tests {
             url_path_norm: "/",
             binary_path: None,
             target_ips: ips,
-            target_port: port,
         }
     }
 
@@ -797,16 +787,16 @@ mod tests {
         let hit = ["10.1.2.3".parse().unwrap()];
         let miss = ["192.168.1.1".parse().unwrap()];
         assert_eq!(
-            evaluate("g", "cdn.com", "GET", "/", "/", None, &hit, 443, &conf).reason,
+            evaluate("g", "cdn.com", "GET", "/", "/", None, &hit, &conf).reason,
             Reason::BlacklistMatch
         );
         assert_eq!(
-            evaluate("g", "cdn.com", "GET", "/", "/", None, &miss, 443, &conf).reason,
+            evaluate("g", "cdn.com", "GET", "/", "/", None, &miss, &conf).reason,
             Reason::DefaultPolicy
         );
         // 空 IP 集（未解析）：ip 规则集不命中。
         assert_eq!(
-            evaluate("g", "cdn.com", "GET", "/", "/", None, &[], 443, &conf).reason,
+            evaluate("g", "cdn.com", "GET", "/", "/", None, &[], &conf).reason,
             Reason::DefaultPolicy
         );
     }
@@ -959,7 +949,6 @@ mod tests {
                 "/",
                 Some("/usr/bin/wget"),
                 &[],
-                443,
                 &conf
             ),
             Decision {
@@ -979,7 +968,6 @@ mod tests {
                 "/",
                 Some("/usr/bin/curl"),
                 &[],
-                443,
                 &conf
             ),
             Decision {
@@ -999,7 +987,6 @@ mod tests {
                 "/",
                 Some("/usr/bin/python3"),
                 &[],
-                443,
                 &conf
             ),
             Decision {
@@ -1047,20 +1034,18 @@ mod tests {
         );
     }
 
-    // TC9：port 预留——规则集带 port 字段不影响匹配（任意端口均命中）。
+    // TC9：port 预留——规则集带 port 字段不影响匹配（匹配不消费端口）。
     #[test]
     fn tc9_port_reserved_ignored() {
         let _serial = crate::response::debug::testing::serial_guard();
         let mut rs = mk_host_ruleset("a.com", 100, vec![t("*", "*", RuleAction::Allow)]);
         rs.port = Some(8843);
         let conf = fc(Policy::Deny, vec![rs]);
-        for port in [443u16, 80, 8843] {
-            assert_eq!(
-                evaluate("g", "a.com", "GET", "/", "/", None, &[], port, &conf).action,
-                Action::Allow,
-                "port={port} 应命中（预留不参与匹配）"
-            );
-        }
+        assert_eq!(
+            evaluate("g", "a.com", "GET", "/", "/", None, &[], &conf).action,
+            Action::Allow,
+            "port 字段预留不参与匹配"
+        );
     }
 
     // TC10：rule_id 传播——规则命中决策携带命中规则集的 rule_id；
@@ -1305,7 +1290,6 @@ mod tests {
             "/openeuler/trustruntime",
             None,
             &[],
-            443,
             &conf,
         );
         assert_eq!(d.action, Action::Deny);
@@ -1319,7 +1303,6 @@ mod tests {
             "/openeuler/trustruntime",
             None,
             &[],
-            443,
             &conf,
         );
         assert_eq!(d.action, Action::Deny);
@@ -1333,7 +1316,6 @@ mod tests {
             "/openeuler/trustruntime",
             None,
             &[],
-            443,
             &conf,
         );
         assert_eq!(d.action, Action::Deny);
@@ -1346,7 +1328,6 @@ mod tests {
             "/openeuler/trustruntime",
             None,
             &[],
-            443,
             &conf,
         );
         assert_eq!(d.action, Action::Deny);
@@ -1360,7 +1341,6 @@ mod tests {
             "/%6Fpeneuler/trustruntime",
             None,
             &[],
-            443,
             &conf,
         );
         assert_eq!(d.action, Action::Allow);
@@ -1374,7 +1354,6 @@ mod tests {
             "/openeuler/trustruntime",
             None,
             &[],
-            443,
             &conf,
         );
         assert_eq!(d.action, Action::Deny);
@@ -1556,7 +1535,6 @@ mod tests {
             url_path_norm: norm,
             binary_path: None,
             target_ips: &[],
-            target_port: 443,
         };
 
         // 字母编码（%62='b'）：解码形式命中 deny 模式。
@@ -1615,29 +1593,29 @@ mod tests {
         let m = IpMatcher;
         // CIDR 网段命中（网段内/边界/网段外）。
         let ips = [ip("10.1.2.3"), ip("10.255.0.1")];
-        assert!(m.matches(&req_net(&ips, 443), Some("10.0.0.0/8")));
-        assert!(m.matches(&req_net(&ips, 443), Some("10.1.0.0/16")));
-        assert!(!m.matches(&req_net(&ips, 443), Some("10.1.255.0/24")));
+        assert!(m.matches(&req_net(&ips), Some("10.0.0.0/8")));
+        assert!(m.matches(&req_net(&ips), Some("10.1.0.0/16")));
+        assert!(!m.matches(&req_net(&ips), Some("10.1.255.0/24")));
         // 精确 IP（无前缀 = /32）。
-        assert!(m.matches(&req_net(&ips, 443), Some("10.1.2.3")));
-        assert!(!m.matches(&req_net(&ips, 443), Some("10.1.2.4")));
+        assert!(m.matches(&req_net(&ips), Some("10.1.2.3")));
+        assert!(!m.matches(&req_net(&ips), Some("10.1.2.4")));
         // 任一命中（CDN 多 IP 场景）。
         let multi = [ip("1.1.1.1"), ip("203.0.113.7")];
-        assert!(m.matches(&req_net(&multi, 443), Some("203.0.113.0/24")));
+        assert!(m.matches(&req_net(&multi), Some("203.0.113.0/24")));
         // IPv6 与族不互通。
         let v6 = [ip("2001:db8::1")];
-        assert!(m.matches(&req_net(&v6, 443), Some("2001:db8::/32")));
-        assert!(m.matches(&req_net(&v6, 443), Some("2001:db8::1"))); // /128
-        assert!(!m.matches(&req_net(&v6, 443), Some("10.0.0.0/8"))); // v6 不入 v4 网段
+        assert!(m.matches(&req_net(&v6), Some("2001:db8::/32")));
+        assert!(m.matches(&req_net(&v6), Some("2001:db8::1"))); // /128
+        assert!(!m.matches(&req_net(&v6), Some("10.0.0.0/8"))); // v6 不入 v4 网段
         let v4 = [ip("10.0.0.1")];
-        assert!(!m.matches(&req_net(&v4, 443), Some("2001:db8::/32"))); // v4 不入 v6 网段
-                                                                        // /0 全匹配（同族）。
-        assert!(m.matches(&req_net(&v4, 443), Some("0.0.0.0/0")));
+        assert!(!m.matches(&req_net(&v4), Some("2001:db8::/32"))); // v4 不入 v6 网段
+                                                                   // /0 全匹配（同族）。
+        assert!(m.matches(&req_net(&v4), Some("0.0.0.0/0")));
         // 未声明/显式通配：全匹配。
-        assert!(m.matches(&req_net(&ips, 443), None));
-        assert!(m.matches(&req_net(&ips, 443), Some("*")));
+        assert!(m.matches(&req_net(&ips), None));
+        assert!(m.matches(&req_net(&ips), Some("*")));
         // 非法模式防御性不命中（K10 注入口已拒——不可达路径）。
-        assert!(!m.matches(&req_net(&ips, 443), Some("10.0.0.0/33")));
-        assert!(!m.matches(&req_net(&ips, 443), Some("not-an-ip")));
+        assert!(!m.matches(&req_net(&ips), Some("10.0.0.0/33")));
+        assert!(!m.matches(&req_net(&ips), Some("not-an-ip")));
     }
 }

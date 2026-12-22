@@ -165,7 +165,8 @@ pub fn register_identity_resolver(
     resolver: PolicyKeyResolver,
     ctx: Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    let mut slot = crate::utils::lock::recovered(identity_resolver_lock().write(), "identity_resolver");
+    let mut slot =
+        crate::utils::lock::recovered(identity_resolver_lock().write(), "identity_resolver");
     if slot.is_some() {
         panic!("register_identity_resolver called more than once");
     }
@@ -173,10 +174,10 @@ pub fn register_identity_resolver(
 }
 
 /// 取当前 identity resolver（未注册返回 None——调用方 fail-closed）。
-pub(crate) fn identity_resolver() -> Option<(PolicyKeyResolver, Option<Arc<dyn Any + Send + Sync>>)> {
+pub(crate) fn identity_resolver() -> Option<(PolicyKeyResolver, Option<Arc<dyn Any + Send + Sync>>)>
+{
     let slot = crate::utils::lock::recovered(identity_resolver_lock().read(), "identity_resolver");
-    slot.as_ref()
-        .map(|s| (s.resolver.clone(), s.ctx.clone()))
+    slot.as_ref().map(|s| (s.resolver.clone(), s.ctx.clone()))
 }
 
 /// 解析连接身份（便捷封装：未注册 → fallback key）。

@@ -182,8 +182,7 @@ impl CertService {
             }
         };
         let leaf_key = KeyPair::generate().map_err(|_| CertError)?;
-        let mut params =
-            CertificateParams::new(vec![domain.to_string()]).map_err(|_| CertError)?;
+        let mut params = CertificateParams::new(vec![domain.to_string()]).map_err(|_| CertError)?;
         params.distinguished_name = rcgen::DistinguishedName::new();
         let leaf = params
             .signed_by(&leaf_key, &ca.cert, &ca.key)
@@ -213,8 +212,11 @@ impl CertService {
     }
 
     /// 缓存条目数（观测用）。
+    #[cfg_attr(not(test), allow(dead_code))] // 测试观测缝——仅测试构建消费。
     pub(crate) fn cache_len(&self) -> usize {
-        crate::utils::lock::recovered(self.state.lock(), "cert service").cache.len()
+        crate::utils::lock::recovered(self.state.lock(), "cert service")
+            .cache
+            .len()
     }
 }
 

@@ -18,7 +18,7 @@
 //!   闭合存疑 Q5）；
 //! - [`connect_plain_tcp`]：明文 TCP 目标连接（K9 复用映射）；
 //! - [`resolve_identity`]：连接身份解析（resolver 回调，每连接一次）；
-//! - [`production_connector`]：连接器全局单例 + 测试注入缝；
+//! - [`production_connector`]：连接器全局单例；
 //! - [`relay_with_idle_timeout`]：Upgrade 隧道的双向字节透传（连接级空闲
 //!   超时 + 半关闭传播 + 写路径独立预算）——hyper `on_upgrade()` 原始流
 //!   的消费方。
@@ -189,22 +189,8 @@ impl TargetConnector {
     }
 }
 
-/// 连接器覆盖（测试注入用——None 时回退生产单例）。
-static CONNECTOR_OVERRIDE: std::sync::RwLock<Option<Arc<TargetConnector>>> =
-    std::sync::RwLock::new(None);
-
-/// 设置连接器覆盖（测试注入用）。
-pub fn set_connector_override(connector: Option<Arc<TargetConnector>>) {
-    *crate::utils::lock::recovered(CONNECTOR_OVERRIDE.write(), "connector_override") = connector;
-}
-
-/// 生产连接器单例（覆盖优先——测试注入可见；系统信任锚 + 30s 超时）。
+/// 生产连接器单例（系统信任锚 + 30s 超时）。
 pub fn production_connector() -> Arc<TargetConnector> {
-    if let Some(c) =
-        crate::utils::lock::recovered(CONNECTOR_OVERRIDE.read(), "connector_override").as_ref()
-    {
-        return c.clone();
-    }
     static CONNECTOR: std::sync::OnceLock<Arc<TargetConnector>> = std::sync::OnceLock::new();
     CONNECTOR
         .get_or_init(|| {

@@ -122,8 +122,7 @@ macro_rules! log_error {
 }
 
 /// 测试捕获缝（集成测试断言日志事件；**仅测试构建可达**——`test-util`
-/// feature 门禁，与 `config::global_config::testing` 同一自引用
-/// dev-dependency 机制启用）。
+/// feature 门禁，经自引用 dev-dependency 机制启用）。
 ///
 /// guard 持有期间独占回调槽与捕获锁（测试间串行化），丢弃时恢复先前回调。
 #[cfg(feature = "test-util")]

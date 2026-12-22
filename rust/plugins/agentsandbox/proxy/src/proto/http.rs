@@ -117,9 +117,15 @@ pub fn block_status(reason: Reason) -> http::StatusCode {
 fn is_policy_rejection(reason: Reason) -> bool {
     matches!(
         reason,
-        Reason::WhitelistMatch | Reason::BlacklistMatch | Reason::DefaultPolicy
-            | Reason::BinaryNotFound | Reason::InferenceRoute | Reason::MalformedPath
-            | Reason::Ask | Reason::AskHandlerMissing | Reason::AskTimeout
+        Reason::WhitelistMatch
+            | Reason::BlacklistMatch
+            | Reason::DefaultPolicy
+            | Reason::BinaryNotFound
+            | Reason::InferenceRoute
+            | Reason::MalformedPath
+            | Reason::Ask
+            | Reason::AskHandlerMissing
+            | Reason::AskTimeout
     )
 }
 
@@ -186,48 +192,59 @@ pub fn connect_established_response() -> http::Response<B> {
 
 // ===== HTTP 审计条目组装辅助 =====
 
-fn http_deny_entry(
-    policy_key: &str,
-    domain: &str,
-    method: &str,
-    url_path: &str,
-    reason: Reason,
-    rule_id: Option<&str>,
-    target_ips: Option<&str>,
+/// HTTP 审计条目组装入参（deny/allow 共享的公共维度——K3 审计视图）。
+struct HttpEntryCtx<'a> {
+    policy_key: &'a str,
+    domain: &'a str,
+    method: &'a str,
+    url_path: &'a str,
+    rule_id: Option<&'a str>,
+    target_ips: Option<&'a str>,
     is_tls: bool,
+}
+
+fn http_deny_entry(
+    ctx: &HttpEntryCtx<'_>,
+    reason: Reason,
 ) -> crate::response::audit::AuditLogEntry {
     build_entry(
-        policy_key,
+        ctx.policy_key,
         Action::Deny,
         reason,
         None,
-        target_ips,
-        rule_id,
-        ProtocolFields::Http { domain: domain.to_string(), method: method.to_string(), url_path: url_path.to_string(), status_code: 0, is_tls },
+        ctx.target_ips,
+        ctx.rule_id,
+        ProtocolFields::Http {
+            domain: ctx.domain.to_string(),
+            method: ctx.method.to_string(),
+            url_path: ctx.url_path.to_string(),
+            status_code: 0,
+            is_tls: ctx.is_tls,
+        },
     )
 }
 
 fn http_allow_entry(
-    policy_key: &str,
-    domain: &str,
-    method: &str,
-    url_path: &str,
+    ctx: &HttpEntryCtx<'_>,
     reason: Reason,
     status: u16,
     alert: bool,
-    rule_id: Option<&str>,
     source_ip: &str,
-    target_ips: Option<&str>,
-    is_tls: bool,
 ) -> crate::response::audit::AuditLogEntry {
     build_entry(
-        policy_key,
+        ctx.policy_key,
         if alert { Action::Alert } else { Action::Allow },
         reason,
         Some(source_ip),
-        target_ips,
-        rule_id,
-        ProtocolFields::Http { domain: domain.to_string(), method: method.to_string(), url_path: url_path.to_string(), status_code: status, is_tls },
+        ctx.target_ips,
+        ctx.rule_id,
+        ProtocolFields::Http {
+            domain: ctx.domain.to_string(),
+            method: ctx.method.to_string(),
+            url_path: ctx.url_path.to_string(),
+            status_code: status,
+            is_tls: ctx.is_tls,
+        },
     )
 }
 
@@ -263,19 +280,16 @@ fn config_missing_response(
         Some(source_ip),
         None,
         None,
-        ProtocolFields::Http { domain: domain.to_string(), method: method.to_string(), url_path: url_path.to_string(), status_code: 0, is_tls },
+        ProtocolFields::Http {
+            domain: domain.to_string(),
+            method: method.to_string(),
+            url_path: url_path.to_string(),
+            status_code: 0,
+            is_tls,
+        },
     );
     audit_deny(&entry, Reason::ConfigNotFound)
 }
-
-
-/// 背景：过滤引擎若仅按原始 wire 路径匹配，Agent 可用百分号编码
-///（如 `/%6Fpeneuler`，%6F='o'）逃过 `*openeuler/*` 类规则——符合
-/// RFC 3986 的源站解码后路由到同一被禁资源。防护语义（**两形式
-/// 匹配**）：规则 path 条件命中 = 命中原始 wire 路径**或**全解码
-/// 路径任一。
-///
-/// 本函数只做**解码判定视图**，不改写转发字节：上游转发保留客户端
 
 /// 路径解码失败（malformed——服务层映射 `Reason::MalformedPath`）。
 ///
@@ -284,6 +298,13 @@ fn config_missing_response(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathNormError;
 
+/// 背景：过滤引擎若仅按原始 wire 路径匹配，Agent 可用百分号编码
+///（如 `/%6Fpeneuler`，%6F='o'）逃过 `*openeuler/*` 类规则——符合
+/// RFC 3986 的源站解码后路由到同一被禁资源。防护语义（**两形式
+/// 匹配**）：规则 path 条件命中 = 命中原始 wire 路径**或**全解码
+/// 路径任一。
+///
+/// 本函数只做**解码判定视图**，不改写转发字节：上游转发保留客户端
 /// 对原始 wire 路径做百分号全解码（两形式匹配的规范化视图）。
 ///   hyper 请求行解析已保证，此处兜底）；
 /// - 无 `%` 快路径：原样返回（绝大多数请求不含编码，零分配开销）。
@@ -347,7 +368,10 @@ pub async fn serve_plaintext(
     let conn_ctx = Arc::new(ConnContext {
         policy_key,
         binary_path,
-        protocol: crate::forward::context::ProtocolContext::Http { sni: None, plaintext: true },
+        protocol: crate::forward::context::ProtocolContext::Http {
+            sni: None,
+            plaintext: true,
+        },
         peer,
         local,
     });
@@ -400,21 +424,20 @@ async fn handle_request(
     //    ——缺失即 503，与无 SNI 对齐 fail-closed；Host 头可带端口——
     //    2026-09-09 目标端口维度输入与明文转发端口依据）。
     let Some((domain, host_port)) = resolve_host(&conn, &req) else {
-        return Ok(config_missing_response(&conn.policy_key, "-", req.method().as_str(), req.uri().path(), &conn.peer.ip().to_string(), conn.is_plaintext()));
+        return Ok(config_missing_response(
+            &conn.policy_key,
+            "-",
+            req.method().as_str(),
+            req.uri().path(),
+            &conn.peer.ip().to_string(),
+            conn.is_plaintext(),
+        ));
     };
     // 0.1 CONNECT 归一化（2026-10 显式代理形态）：authority-form URI 的
     //     path 为空串（http crate 语义）——归一为 "/"，使求值
     //     targetrules、审计 url_path 与推理匹配的 path 语义与 origin-form
     //     一致（"*/"规则均可按惯例匹配）。归一失败维持原样（防御性）。
     let req = normalize_connect_uri(req);
-    // 目标端口：明文 = Host 显式端口缺省 80；TLS = 请求级端口（h1 Host
-    // 头 / h2 authority——非默认端口客户端必携带）缺省 443（2026-09-12）。
-    let target_port = if conn.is_plaintext() {
-        host_port.unwrap_or(80)
-    } else {
-        host_port.unwrap_or(443)
-    };
-
     // 0.2 系统级开关快照（2026-12 单开关，每请求读——热更新即时生效）：
     //     decrypt_enabled=false → http/https 仅处理 CONNECT——其余消息
     //     不求值不审计直接放过（推理分流同旁路）；CONNECT 求值仅 host
@@ -440,7 +463,14 @@ async fn handle_request(
     //    每请求实时查表；未注册 key → 503 拒绝——fail-closed）。
     let policy_key = conn.policy_key.clone();
     let Some(fc) = crate::config::policy::config_for(&policy_key) else {
-        return Ok(config_missing_response(&conn.policy_key, &domain, req.method().as_str(), req.uri().path(), &conn.peer.ip().to_string(), conn.is_plaintext()));
+        return Ok(config_missing_response(
+            &conn.policy_key,
+            &domain,
+            req.method().as_str(),
+            req.uri().path(),
+            &conn.peer.ip().to_string(),
+            conn.is_plaintext(),
+        ));
     };
 
     // binary 维度 + 路径规范化（host-only 模式跳过——维度不参与匹配；
@@ -452,7 +482,18 @@ async fn handle_request(
         // 2. binary 维度（连接级已解析——resolver 一次解析全连接复用；
         //    规则含 binary 条件且未解析 → binary_not_found fail-closed）。
         if fc.has_binary_condition() && conn.binary_path.is_none() {
-            let entry = http_deny_entry(&policy_key, &domain, req.method().as_str(), req.uri().path(), Reason::BinaryNotFound, None, None, conn.is_plaintext());
+            let entry = http_deny_entry(
+                &HttpEntryCtx {
+                    policy_key: &policy_key,
+                    domain: &domain,
+                    method: req.method().as_str(),
+                    url_path: req.uri().path(),
+                    rule_id: None,
+                    target_ips: None,
+                    is_tls: conn.is_plaintext(),
+                },
+                Reason::BinaryNotFound,
+            );
             return Ok(audit_deny(&entry, Reason::BinaryNotFound));
         }
 
@@ -466,7 +507,18 @@ async fn handle_request(
             Ok(n) => n,
             Err(_) => {
                 crate::log_info!("server", "deny: malformed path policy_key={policy_key}");
-                let entry = http_deny_entry(&policy_key, &domain, req.method().as_str(), req.uri().path(), Reason::MalformedPath, None, None, conn.is_plaintext());
+                let entry = http_deny_entry(
+                    &HttpEntryCtx {
+                        policy_key: &policy_key,
+                        domain: &domain,
+                        method: req.method().as_str(),
+                        url_path: req.uri().path(),
+                        rule_id: None,
+                        target_ips: None,
+                        is_tls: conn.is_plaintext(),
+                    },
+                    Reason::MalformedPath,
+                );
                 return Ok(audit_deny(&entry, Reason::MalformedPath));
             }
         }
@@ -480,7 +532,18 @@ async fn handle_request(
             Some(ips) => ips,
             None => {
                 crate::log_warn!("server", "dns resolve failed; blocked (fail-closed)");
-                let entry = http_deny_entry(&policy_key, &domain, req.method().as_str(), req.uri().path(), Reason::DnsResolveError, None, None, conn.is_plaintext());
+                let entry = http_deny_entry(
+                    &HttpEntryCtx {
+                        policy_key: &policy_key,
+                        domain: &domain,
+                        method: req.method().as_str(),
+                        url_path: req.uri().path(),
+                        rule_id: None,
+                        target_ips: None,
+                        is_tls: conn.is_plaintext(),
+                    },
+                    Reason::DnsResolveError,
+                );
                 return Ok(audit_deny(&entry, Reason::DnsResolveError));
             }
         }
@@ -518,7 +581,6 @@ async fn handle_request(
             &norm_path,
             conn.binary_path.as_deref(),
             &target_ips,
-            target_port,
             &fc,
         )
     };
@@ -527,16 +589,7 @@ async fn handle_request(
     //     集成方注册的 ask handler 异步决议（handler 缺失/panic/超时
     //     fail-closed deny；等待期间 TCP 连接保持不关闭）。
     if decision.action == Action::Ask {
-        match resolve_ask(
-            &conn,
-            &syscfg,
-            &policy_key,
-            &domain,
-            req.method().as_str(),
-            raw_path,
-        )
-        .await
-        {
+        match resolve_ask(&conn, &syscfg, &policy_key, &domain, req.method().as_str()).await {
             AskOutcome::Allowed => {
                 decision = Decision {
                     action: Action::Allow,
@@ -579,7 +632,18 @@ async fn handle_request(
             reason,
             policy_key
         );
-        let entry = http_deny_entry(&policy_key, &domain, req.method().as_str(), req.uri().path(), reason, rule_id, target_ip_str.as_deref(), conn.is_plaintext());
+        let entry = http_deny_entry(
+            &HttpEntryCtx {
+                policy_key: &policy_key,
+                domain: &domain,
+                method: req.method().as_str(),
+                url_path: req.uri().path(),
+                rule_id,
+                target_ips: target_ip_str.as_deref(),
+                is_tls: conn.is_plaintext(),
+            },
+            reason,
+        );
         return Ok(audit_deny(&entry, reason));
     }
 
@@ -723,7 +787,6 @@ async fn resolve_ask(
     policy_key: &str,
     domain: &str,
     method: &str,
-    url_path: &str,
 ) -> AskOutcome {
     let Some(handler) = crate::config::streams_handler::ask_handler() else {
         crate::log_warn!(
@@ -755,7 +818,8 @@ async fn resolve_ask(
     let joined = if syscfg.connection.ask_timeout == 0 {
         task.await
     } else {
-        match tokio::time::timeout(Duration::from_millis(syscfg.connection.ask_timeout), task).await {
+        match tokio::time::timeout(Duration::from_millis(syscfg.connection.ask_timeout), task).await
+        {
             Ok(r) => r,
             Err(_) => {
                 crate::log_warn!(
@@ -948,7 +1012,18 @@ async fn handle_inference(
     //    应用修改列表（method/uri 不可改——新契约收敛为仅 header/body）。
     let (headers, body) = match decision.result {
         InferenceResult::Block => {
-            let entry = http_deny_entry(&policy_key, &domain, method.as_str(), uri.path(), Reason::InferenceRoute, None, None, conn.is_plaintext());
+            let entry = http_deny_entry(
+                &HttpEntryCtx {
+                    policy_key: &policy_key,
+                    domain: &domain,
+                    method: method.as_str(),
+                    url_path: uri.path(),
+                    rule_id: None,
+                    target_ips: None,
+                    is_tls: conn.is_plaintext(),
+                },
+                Reason::InferenceRoute,
+            );
             return Ok(audit_deny(&entry, Reason::InferenceRoute));
         }
         // Forward：修改列表忽略（防御性——外部库应为空列表）。
@@ -1056,7 +1131,18 @@ async fn handle_inference_connect(
     );
 
     if decision.result == InferenceResult::Block {
-        let entry = http_deny_entry(&policy_key, &domain, method.as_str(), uri.path(), Reason::InferenceRoute, None, None, conn.is_plaintext());
+        let entry = http_deny_entry(
+            &HttpEntryCtx {
+                policy_key: &policy_key,
+                domain: &domain,
+                method: method.as_str(),
+                url_path: uri.path(),
+                rule_id: None,
+                target_ips: None,
+                is_tls: conn.is_plaintext(),
+            },
+            Reason::InferenceRoute,
+        );
         return Ok(audit_deny(&entry, Reason::InferenceRoute));
     }
     // Forward/Modified → 盲隧道（修改列表忽略——隧道内容加密不可改）。
@@ -1149,19 +1235,42 @@ async fn establish_connect_tunnel(
     //    隧道内将做 MITM 时（decrypt_enabled=true）——降级模式下隧道
     //    内为纯盲隧道，CA 不再是前置依赖。
     let registry = global_config::production_components();
-    if registry.system_config().feature.decrypt_enabled
-        && !crate::config::cert::has_ca()
-    {
+    if registry.system_config().feature.decrypt_enabled && !crate::config::cert::has_ca() {
         crate::log_error!(
             "server",
             "connect rejected: ca_error (policy_key={policy_key})"
         );
-        let entry = http_deny_entry(&policy_key, &domain, method.as_str(), uri.path(), Reason::CaError, rule_id, target_ip_str.as_deref(), conn.is_plaintext());
+        let entry = http_deny_entry(
+            &HttpEntryCtx {
+                policy_key: &policy_key,
+                domain: &domain,
+                method: method.as_str(),
+                url_path: uri.path(),
+                rule_id,
+                target_ips: target_ip_str.as_deref(),
+                is_tls: conn.is_plaintext(),
+            },
+            Reason::CaError,
+        );
         return Ok(audit_deny(&entry, Reason::CaError));
     }
 
     // 2. 审计 allow（status=200；先于 200 回传——fail-closed 排序）。
-    let allow = http_allow_entry(&policy_key, &domain, method.as_str(), uri.path(), reason, 200, alert, rule_id, &conn.peer.ip().to_string(), target_ip_str.as_deref(), conn.is_plaintext());
+    let allow = http_allow_entry(
+        &HttpEntryCtx {
+            policy_key: &policy_key,
+            domain: &domain,
+            method: method.as_str(),
+            url_path: uri.path(),
+            rule_id,
+            target_ips: target_ip_str.as_deref(),
+            is_tls: conn.is_plaintext(),
+        },
+        reason,
+        200,
+        alert,
+        &conn.peer.ip().to_string(),
+    );
     if let Some(blocked) = audit_allow(&allow) {
         return Ok(blocked);
     }
@@ -1215,7 +1324,7 @@ fn spawn_connect_tunnel(
                         relay_with_idle_timeout(prefixed, target, timeout).await;
                     }
                     Err(e) => {
-                    let port = host_port.unwrap_or(443);
+                        let port = host_port.unwrap_or(443);
                         crate::log_warn!(
                             "server",
                             "connect blind outbound failed: host={} port={} reason={:?}",
@@ -1248,7 +1357,7 @@ fn spawn_connect_tunnel(
                     relay_with_idle_timeout(prefixed, target, timeout).await;
                 }
                 Err(e) => {
-                    let port = host_port.unwrap_or(if false { 80 } else { 443 });
+                    let port = host_port.unwrap_or(443);
                     crate::log_warn!(
                         "server",
                         "connect fallback outbound failed: host={} port={} reason={:?}",
@@ -1423,7 +1532,18 @@ async fn forward_request(
                 policy_key
             );
             if audit {
-                let entry = http_deny_entry(&policy_key, &domain, method.as_str(), uri.path(), e.reason(), rule_id, target_ip_str.as_deref(), conn.is_plaintext());
+                let entry = http_deny_entry(
+                    &HttpEntryCtx {
+                        policy_key: &policy_key,
+                        domain: &domain,
+                        method: method.as_str(),
+                        url_path: uri.path(),
+                        rule_id,
+                        target_ips: target_ip_str.as_deref(),
+                        is_tls: conn.is_plaintext(),
+                    },
+                    e.reason(),
+                );
                 return Ok(audit_deny(&entry, e.reason()));
             }
             return Ok(box_body(block_response(e.reason())));
@@ -1452,7 +1572,21 @@ async fn forward_request(
     // 审计（真实 status_code——Q6 修复；先于响应回传发起方：审计 Err
     // 时不回传，无未审计流量；放过模式跳过——无审计条目）。
     if audit {
-        let allow = http_allow_entry(&policy_key, &domain, method.as_str(), uri.path(), reason, status.as_u16(), alert, rule_id, &conn.peer.ip().to_string(), target_ip_str.as_deref(), conn.is_plaintext());
+        let allow = http_allow_entry(
+            &HttpEntryCtx {
+                policy_key: &policy_key,
+                domain: &domain,
+                method: method.as_str(),
+                url_path: uri.path(),
+                rule_id,
+                target_ips: target_ip_str.as_deref(),
+                is_tls: conn.is_plaintext(),
+            },
+            reason,
+            status.as_u16(),
+            alert,
+            &conn.peer.ip().to_string(),
+        );
         if let Some(blocked) = audit_allow(&allow) {
             conn_handle.abort();
             return Ok(blocked);
@@ -1641,7 +1775,7 @@ pub async fn mitm_serve_io<I>(
     };
     // SNI + ALPN（协商协议分发依据，D5）。
     let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-    let Ok(handshake) = tls::handshake_context(&resolver, alpn.as_deref()) else {
+    let Ok(handshake) = tls::handshake_context(&resolver) else {
         return;
     };
     let sni = handshake.sni;
@@ -1655,7 +1789,10 @@ pub async fn mitm_serve_io<I>(
     let conn_ctx = Arc::new(ConnContext {
         policy_key,
         binary_path,
-        protocol: crate::forward::context::ProtocolContext::Http { sni: Some(sni.clone()), plaintext: false },
+        protocol: crate::forward::context::ProtocolContext::Http {
+            sni: Some(sni.clone()),
+            plaintext: false,
+        },
         peer,
         local,
     });
@@ -1816,7 +1953,10 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        crate::config::inference::set_inference_routes(routes(&[("api.example.com", "/v1/chat")]), None);
+        crate::config::inference::set_inference_routes(
+            routes(&[("api.example.com", "/v1/chat")]),
+            None,
+        );
         // 精确命中。
         assert!(inference_route_matched("api.example.com", "/v1/chat"));
         // host 大小写不敏感（DNS 语义）。
@@ -1832,7 +1972,10 @@ mod tests {
         // host 不匹配。
         assert!(!inference_route_matched("other.example.com", "/v1/chat"));
         // 多条目任一命中。
-        crate::config::inference::set_inference_routes(routes(&[("a.com", "/x"), ("b.com", "/y")]), None);
+        crate::config::inference::set_inference_routes(
+            routes(&[("a.com", "/x"), ("b.com", "/y")]),
+            None,
+        );
         assert!(inference_route_matched("b.com", "/y"));
         // 空列表永不命中。
         crate::config::inference::set_inference_routes(vec![], None);
@@ -1974,14 +2117,20 @@ mod tests {
         let conn_tls = |sni: &str| ConnContext {
             policy_key: "c-test".to_string(),
             binary_path: None,
-            protocol: crate::forward::context::ProtocolContext::Http { sni: Some(sni.to_string()), plaintext: false },
+            protocol: crate::forward::context::ProtocolContext::Http {
+                sni: Some(sni.to_string()),
+                plaintext: false,
+            },
             peer: "127.0.0.1:9000".parse().unwrap(),
             local: "127.0.0.1:19443".parse().unwrap(),
         };
         let conn_plain = || ConnContext {
             policy_key: "c-test".to_string(),
             binary_path: None,
-            protocol: crate::forward::context::ProtocolContext::Http { sni: None, plaintext: true },
+            protocol: crate::forward::context::ProtocolContext::Http {
+                sni: None,
+                plaintext: true,
+            },
             peer: "127.0.0.1:9000".parse().unwrap(),
             local: "127.0.0.1:19443".parse().unwrap(),
         };

@@ -36,7 +36,9 @@ pub struct ProxyModeConfig {
 
 impl Default for ProxyModeConfig {
     fn default() -> Self {
-        Self { proxy_mode: "explicit".to_string() }
+        Self {
+            proxy_mode: "explicit".to_string(),
+        }
     }
 }
 
@@ -51,7 +53,10 @@ pub struct FeatureConfig {
 
 impl Default for FeatureConfig {
     fn default() -> Self {
-        Self { decrypt_enabled: true, socks5_enabled: true }
+        Self {
+            decrypt_enabled: true,
+            socks5_enabled: true,
+        }
     }
 }
 
@@ -329,57 +334,22 @@ pub fn system_config() -> SystemConfig {
     crate::utils::lock::recovered(system_config_lock().read(), "system_config").clone()
 }
 
-// ===== 测试注入缝 =====
-
-#[cfg(feature = "test-util")]
-#[doc(hidden)]
-pub mod testing {
-    use std::sync::Arc;
-    use super::*;
-
-    static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    pub struct InstalledRuntime {
-        _guard: std::sync::MutexGuard<'static, ()>,
-        previous: Option<Arc<Registry>>,
-    }
-
-    impl Drop for InstalledRuntime {
-        fn drop(&mut self) {
-            set_components_override(self.previous.take());
-        }
-    }
-
-    pub fn clear() -> InstalledRuntime {
-        let guard = INSTALL_LOCK.lock().expect("install lock poisoned");
-        let previous = crate::utils::lock::recovered(COMPONENTS_OVERRIDE.read(), "components_override").clone().take();
-        set_components_override(None);
-        InstalledRuntime { _guard: guard, previous }
-    }
-
-    pub fn install(components: Option<Arc<Registry>>) -> InstalledRuntime {
-        let guard = INSTALL_LOCK.lock().expect("install lock poisoned");
-        let previous = crate::utils::lock::recovered(COMPONENTS_OVERRIDE.read(), "components_override").clone().take();
-        set_components_override(components);
-        InstalledRuntime { _guard: guard, previous }
-    }
-
-    pub fn install_fake_noop() -> InstalledRuntime {
-        install(Some(Arc::new(Registry::new())))
-    }
-}
-
 // ===== 向后兼容：Registry 保留为测试注入载体 =====
 
 pub struct Registry;
 
 impl Default for Registry {
-    fn default() -> Self { Self }
+    fn default() -> Self {
+        Self
+    }
 }
 
 impl Registry {
-    pub fn new() -> Self { Self }
+    pub fn new() -> Self {
+        Self
+    }
 
+    #[cfg_attr(not(test), allow(dead_code))] // 预留注入面——测试消费。
     pub fn set_system_config(&self, config: SystemConfig) -> Result<(), SystemConfigError> {
         set_system_config(config)
     }
@@ -391,12 +361,17 @@ impl Registry {
 
 static COMPONENTS_OVERRIDE: RwLock<Option<Arc<Registry>>> = RwLock::new(None);
 
+/// 设置组件覆盖（预留——测试装配接线；None = 生产单例）。
+#[allow(dead_code)] // 预留注入缝——当前无写入方，保留装配点。
 pub fn set_components_override(components: Option<Arc<Registry>>) {
     *crate::utils::lock::recovered(COMPONENTS_OVERRIDE.write(), "components_override") = components;
 }
 
+/// 生产组件单例（覆盖优先——测试注入可见）。
 pub fn production_components() -> Arc<Registry> {
-    if let Some(c) = crate::utils::lock::recovered(COMPONENTS_OVERRIDE.read(), "components_override").as_ref() {
+    if let Some(c) =
+        crate::utils::lock::recovered(COMPONENTS_OVERRIDE.read(), "components_override").as_ref()
+    {
         return c.clone();
     }
     static REGISTRY: OnceLock<Arc<Registry>> = OnceLock::new();

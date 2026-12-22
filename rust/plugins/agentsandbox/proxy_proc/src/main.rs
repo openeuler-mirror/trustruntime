@@ -326,9 +326,17 @@ impl ProxyProcConfig {
 /// 日志仅输出解析结果（布尔/数值——无敏感内容）。
 fn parse_system_config() -> anyhow::Result<SystemConfig> {
     let decrypt = std::env::var("AGENTSANDBOX_DECRYPT_ENABLED").unwrap_or_default();
-    let decrypt = if decrypt.trim().is_empty() { None } else { Some(decrypt.trim()) };
+    let decrypt = if decrypt.trim().is_empty() {
+        None
+    } else {
+        Some(decrypt.trim())
+    };
     let ask_timeout = std::env::var("AGENTSANDBOX_ASK_TIMEOUT_MS").unwrap_or_default();
-    let ask_timeout = if ask_timeout.trim().is_empty() { None } else { Some(ask_timeout.trim()) };
+    let ask_timeout = if ask_timeout.trim().is_empty() {
+        None
+    } else {
+        Some(ask_timeout.trim())
+    };
 
     let mut sc = SystemConfig::default();
     sc.feature.decrypt_enabled = parse_decrypt_enabled(decrypt)?;
@@ -345,7 +353,10 @@ fn parse_decrypt_enabled(raw: Option<&str>) -> anyhow::Result<bool> {
     match raw {
         None | Some("true") => Ok(true),
         Some("false") => Ok(false),
-        Some(other) => anyhow::bail!("AGENTSANDBOX_DECRYPT_ENABLED must be \"true\" or \"false\", got: {}", other),
+        Some(other) => anyhow::bail!(
+            "AGENTSANDBOX_DECRYPT_ENABLED must be \"true\" or \"false\", got: {}",
+            other
+        ),
     }
 }
 
@@ -481,13 +492,9 @@ mod tests {
     #[test]
     fn system_config_env_parsing() {
         // decrypt：未设 → true（默认）。
-        assert!(parse_decrypt_enabled(None).unwrap().decrypt_enabled);
-        assert!(parse_decrypt_enabled(Some("true")).unwrap().decrypt_enabled);
-        assert!(
-            !parse_decrypt_enabled(Some("false"))
-                .unwrap()
-                .decrypt_enabled
-        );
+        assert!(parse_decrypt_enabled(None).unwrap());
+        assert!(parse_decrypt_enabled(Some("true")).unwrap());
+        assert!(!parse_decrypt_enabled(Some("false")).unwrap());
         assert!(parse_decrypt_enabled(Some("yes")).is_err());
         assert!(parse_decrypt_enabled(Some("")).is_err());
 

@@ -96,7 +96,7 @@ fn parse_upstream(raw: &str) -> Result<UpstreamEndpoint, InvalidUpstreamProxy> {
     })
 }
 
-/// 进程级单例存储（可更新——测试注入用）。
+/// 进程级单例存储（init_from_env 装配——修正 env 后可重调）。
 static HTTP: std::sync::RwLock<Option<UpstreamEndpoint>> = std::sync::RwLock::new(None);
 static HTTPS: std::sync::RwLock<Option<UpstreamEndpoint>> = std::sync::RwLock::new(None);
 
@@ -108,16 +108,6 @@ pub fn init_from_env() -> Result<(), InvalidUpstreamProxy> {
     *crate::utils::lock::recovered(HTTP.write(), "upstream_http") = http;
     *crate::utils::lock::recovered(HTTPS.write(), "upstream_https") = https;
     Ok(())
-}
-
-/// 设置上游 HTTP 代理端点（测试注入用——None = 直连）。
-pub fn set_upstream_http(endpoint: Option<UpstreamEndpoint>) {
-    *crate::utils::lock::recovered(HTTP.write(), "upstream_http") = endpoint;
-}
-
-/// 设置上游 HTTPS 代理端点（测试注入用——None = 直连）。
-pub fn set_upstream_https(endpoint: Option<UpstreamEndpoint>) {
-    *crate::utils::lock::recovered(HTTPS.write(), "upstream_https") = endpoint;
 }
 
 /// 获取上游 HTTP 代理端点（明文路径；None = 直连——出站 TCP 经上游

@@ -24,7 +24,6 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 
-use crate::config::global_config;
 use crate::forward::context::ConnContext;
 use crate::forward::{
     connect_plain_tcp, connect_upstream_plain, relay_with_idle_timeout, AsyncReadWrite,
@@ -32,7 +31,7 @@ use crate::forward::{
 };
 use crate::proto::http::{block_response, box_body, B};
 use crate::proto::TargetStream;
-use crate::response::audit::{audit, build_entry, ProtocolFields};
+use crate::response::audit::{build_entry, ProtocolFields};
 use crate::response::{Action, Reason};
 
 /// Upgrade 请求判定（h1：GET + 非空 Upgrade 头——隧道分支判别器）。
@@ -98,9 +97,19 @@ pub async fn handle_upgrade(
                 policy_key
             );
             let entry = build_entry(
-                &policy_key, Action::Deny, e.reason(),
-                None, target_ip_str.as_deref(), rule_id,
-                ProtocolFields::Http { domain: domain.to_string(), method: method.to_string(), url_path: uri.to_string(), status_code: 0, is_tls: !conn.is_plaintext() },
+                &policy_key,
+                Action::Deny,
+                e.reason(),
+                None,
+                target_ip_str.as_deref(),
+                rule_id,
+                ProtocolFields::Http {
+                    domain: domain.to_string(),
+                    method: method.to_string(),
+                    url_path: uri.to_string(),
+                    status_code: 0,
+                    is_tls: !conn.is_plaintext(),
+                },
             );
             if let Err(audit_e) = crate::response::audit::audit(&entry) {
                 crate::log_error!("server", "audit delivery failed: {audit_e}");
@@ -142,9 +151,19 @@ pub async fn handle_upgrade(
     //    放过模式跳过——decrypt_enabled=false 的放过升级）。
     if audit {
         let entry = build_entry(
-            &policy_key, if alert { Action::Alert } else { Action::Allow }, reason,
-            Some(&conn.peer.ip().to_string()), target_ip_str.as_deref(), rule_id,
-            ProtocolFields::Http { domain: domain.to_string(), method: method.to_string(), url_path: uri.to_string(), status_code: status, is_tls: !conn.is_plaintext() },
+            &policy_key,
+            if alert { Action::Alert } else { Action::Allow },
+            reason,
+            Some(&conn.peer.ip().to_string()),
+            target_ip_str.as_deref(),
+            rule_id,
+            ProtocolFields::Http {
+                domain: domain.to_string(),
+                method: method.to_string(),
+                url_path: uri.to_string(),
+                status_code: status,
+                is_tls: !conn.is_plaintext(),
+            },
         );
         match crate::response::audit::audit(&entry) {
             Ok(()) => {}

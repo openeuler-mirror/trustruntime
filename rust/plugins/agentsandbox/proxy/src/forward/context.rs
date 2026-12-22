@@ -14,7 +14,9 @@ pub enum ProtocolContext {
         /// 是否明文 HTTP 连接。
         plaintext: bool,
     },
-    /// SOCKS5 协议上下文。
+    /// SOCKS5 协议上下文（预留——socks5 serve 路径未接入，socks5_enabled
+    /// 开关与审计 ProtocolFields::Socks5* 已备）。
+    #[allow(dead_code)] // 预留变体——构造点随 socks5 serve 接入补齐。
     Socks5,
 }
 

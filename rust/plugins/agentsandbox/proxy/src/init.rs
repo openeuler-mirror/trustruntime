@@ -685,33 +685,66 @@ mod tests {
         let conn = ConnContext {
             policy_key: "c-test".to_string(),
             binary_path: None,
-            protocol: crate::forward::context::ProtocolContext::Http { sni: Some("a.com".to_string()), plaintext: false },
+            protocol: crate::forward::context::ProtocolContext::Http {
+                sni: Some("a.com".to_string()),
+                plaintext: false,
+            },
             peer: "127.0.0.1:9000".parse().unwrap(),
             local: "127.0.0.1:19443".parse().unwrap(),
         };
 
         // alert 标记 → Action::Alert + reason=default_policy。
         let entry = build_entry(
-            &conn.policy_key, Action::Alert, Reason::DefaultPolicy,
-            Some(&conn.peer.ip().to_string()), None, None,
-            ProtocolFields::Http { domain: "a.com".to_string(), method: "GET".to_string(), url_path: "/x".to_string(), status_code: 200, is_tls: true },
+            &conn.policy_key,
+            Action::Alert,
+            Reason::DefaultPolicy,
+            Some(&conn.peer.ip().to_string()),
+            None,
+            None,
+            ProtocolFields::Http {
+                domain: "a.com".to_string(),
+                method: "GET".to_string(),
+                url_path: "/x".to_string(),
+                status_code: 200,
+                is_tls: true,
+            },
         );
         assert_eq!(entry.action, Action::Alert);
         assert_eq!(entry.reason, Reason::DefaultPolicy);
 
         // 常规 allow → Action::Allow。
         let entry = build_entry(
-            &conn.policy_key, Action::Allow, Reason::WhitelistMatch,
-            Some(&conn.peer.ip().to_string()), None, None,
-            ProtocolFields::Http { domain: "a.com".to_string(), method: "GET".to_string(), url_path: "/x".to_string(), status_code: 200, is_tls: true },
+            &conn.policy_key,
+            Action::Allow,
+            Reason::WhitelistMatch,
+            Some(&conn.peer.ip().to_string()),
+            None,
+            None,
+            ProtocolFields::Http {
+                domain: "a.com".to_string(),
+                method: "GET".to_string(),
+                url_path: "/x".to_string(),
+                status_code: 200,
+                is_tls: true,
+            },
         );
         assert_eq!(entry.action, Action::Allow);
 
         // deny 路径恒 Deny。
         let entry = build_entry(
-            &conn.policy_key, Action::Deny, Reason::BlacklistMatch,
-            None, None, None,
-            ProtocolFields::Http { domain: "a.com".to_string(), method: "GET".to_string(), url_path: "/x".to_string(), status_code: 0, is_tls: true },
+            &conn.policy_key,
+            Action::Deny,
+            Reason::BlacklistMatch,
+            None,
+            None,
+            None,
+            ProtocolFields::Http {
+                domain: "a.com".to_string(),
+                method: "GET".to_string(),
+                url_path: "/x".to_string(),
+                status_code: 0,
+                is_tls: true,
+            },
         );
         assert_eq!(entry.action, Action::Deny);
     }
