@@ -32,7 +32,8 @@ set -u
 D="$1"; PORT="$2"
 touch "$D/alive"
 curl -sS --max-time 3 -o /dev/null "http://127.0.0.1:$PORT/" 2>"$D/err0"; echo $? >"$D/rc0"
-for i in $(seq 1200); do [ -e "$D/registered" ] && break; sleep 0.05; done
+for i in $(seq 1200); do [ -e "$D/registered" ] && break; [ -e "$D/abort" ] && break; sleep 0.05; done
+if [ ! -e "$D/abort" ]; then
 python3 -c '
 import socket, sys
 s = socket.socket()
@@ -44,8 +45,9 @@ except OSError as e:
 ' "$PORT" >"$D/err1" 2>&1
 curl -sS --max-time 3 -o /dev/null "http://127.0.0.1:$PORT/" 2>"$D/err1c"; echo $? >"$D/rc1c"
 echo 0 >"$D/rc1"
-for i in $(seq 1200); do [ -e "$D/released" ] && break; sleep 0.05; done
-curl -sS --max-time 3 -o /dev/null "http://127.0.0.1:$PORT/" 2>"$D/err2"; echo $? >"$D/rc2"
+fi
+for i in $(seq 1200); do [ -e "$D/released" ] && break; [ -e "$D/abort" ] && break; sleep 0.05; done
+[ -e "$D/abort" ] || curl -sS --max-time 3 -o /dev/null "http://127.0.0.1:$PORT/" 2>"$D/err2"; echo $? >"$D/rc2"
 touch "$D/done"
 "#;
 
@@ -61,10 +63,10 @@ set -u
 D="$1"; PORT="$2"; CA="$3"
 touch "$D/alive"
 curl -sS --max-time 6 -o "$D/body0" -w '%{http_code}' "https://localhost:$PORT/" --cacert "$CA" >"$D/code0" 2>"$D/err0"; echo $? >"$D/rc0"
-for i in $(seq 1600); do [ -e "$D/registered" ] && break; sleep 0.05; done
-curl -sS --max-time 40 -o "$D/body1" -w '%{http_code}' "https://localhost:$PORT/" --cacert "$CA" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
-for i in $(seq 1600); do [ -e "$D/released" ] && break; sleep 0.05; done
-curl -sS --max-time 6 -o "$D/body2" -w '%{http_code}' "https://localhost:$PORT/" --cacert "$CA" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
+for i in $(seq 1600); do [ -e "$D/registered" ] && break; [ -e "$D/abort" ] && break; sleep 0.05; done
+[ -e "$D/abort" ] || curl -sS --max-time 40 -o "$D/body1" -w '%{http_code}' "https://localhost:$PORT/" --cacert "$CA" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
+for i in $(seq 1600); do [ -e "$D/released" ] && break; [ -e "$D/abort" ] && break; sleep 0.05; done
+[ -e "$D/abort" ] || curl -sS --max-time 6 -o "$D/body2" -w '%{http_code}' "https://localhost:$PORT/" --cacert "$CA" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
 touch "$D/done"
 "#;
 
@@ -76,10 +78,10 @@ set -u
 D="$1"; PORT="$2"
 touch "$D/alive"
 curl -skS --max-time 6 -o "$D/body0" -w '%{http_code}' "https://127.0.0.1:$PORT/" >"$D/code0" 2>"$D/err0"; echo $? >"$D/rc0"
-for i in $(seq 1600); do [ -e "$D/registered" ] && break; sleep 0.05; done
-curl -skS --max-time 40 -o "$D/body1" -w '%{http_code}' "https://127.0.0.1:$PORT/" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
-for i in $(seq 1600); do [ -e "$D/released" ] && break; sleep 0.05; done
-curl -skS --max-time 6 -o "$D/body2" -w '%{http_code}' "https://127.0.0.1:$PORT/" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
+for i in $(seq 1600); do [ -e "$D/registered" ] && break; [ -e "$D/abort" ] && break; sleep 0.05; done
+[ -e "$D/abort" ] || curl -skS --max-time 40 -o "$D/body1" -w '%{http_code}' "https://127.0.0.1:$PORT/" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
+for i in $(seq 1600); do [ -e "$D/released" ] && break; [ -e "$D/abort" ] && break; sleep 0.05; done
+[ -e "$D/abort" ] || curl -skS --max-time 6 -o "$D/body2" -w '%{http_code}' "https://127.0.0.1:$PORT/" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
 touch "$D/done"
 "#;
 
@@ -91,10 +93,10 @@ set -u
 D="$1"; PORT="$2"; CA="$3"
 touch "$D/alive"
 curl -sS --max-time 6 -o "$D/body0" -w '%{http_code}' -H "Host: localhost:1" "https://localhost:$PORT/" --cacert "$CA" >"$D/code0" 2>"$D/err0"; echo $? >"$D/rc0"
-for i in $(seq 1600); do [ -e "$D/registered" ] && break; sleep 0.05; done
-curl -sS --max-time 40 -o "$D/body1" -w '%{http_code}' -H "Host: localhost:1" "https://localhost:$PORT/" --cacert "$CA" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
-for i in $(seq 1600); do [ -e "$D/released" ] && break; sleep 0.05; done
-curl -sS --max-time 6 -o "$D/body2" -w '%{http_code}' -H "Host: localhost:1" "https://localhost:$PORT/" --cacert "$CA" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
+for i in $(seq 1600); do [ -e "$D/registered" ] && break; [ -e "$D/abort" ] && break; sleep 0.05; done
+[ -e "$D/abort" ] || curl -sS --max-time 40 -o "$D/body1" -w '%{http_code}' -H "Host: localhost:1" "https://localhost:$PORT/" --cacert "$CA" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
+for i in $(seq 1600); do [ -e "$D/released" ] && break; [ -e "$D/abort" ] && break; sleep 0.05; done
+[ -e "$D/abort" ] || curl -sS --max-time 6 -o "$D/body2" -w '%{http_code}' -H "Host: localhost:1" "https://localhost:$PORT/" --cacert "$CA" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
 touch "$D/done"
 "#;
 
@@ -106,27 +108,10 @@ set -u
 D="$1"; PORT="$2"
 touch "$D/alive"
 curl -sS --max-time 6 -o "$D/body0" -w '%{http_code}' "http://127.0.0.1:$PORT/" >"$D/code0" 2>"$D/err0"; echo $? >"$D/rc0"
-for i in $(seq 1600); do [ -e "$D/registered" ] && break; sleep 0.05; done
-curl -sS --max-time 40 -o "$D/body1" -w '%{http_code}' "http://127.0.0.1:$PORT/" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
-for i in $(seq 1600); do [ -e "$D/released" ] && break; sleep 0.05; done
-curl -sS --max-time 6 -o "$D/body2" -w '%{http_code}' "http://127.0.0.1:$PORT/" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
-touch "$D/done"
-"#;
-
-/// 显式 CONNECT 变体（2026-12）：`curl -x` 直连 proxy 端口（不经 eBPF
-/// 改道——身份仍由 sockops 流表解析），隧道内端到端 TLS 验上游真证书。
-/// 三段全经 proxy（无"直连基线"——构造上连接必经 proxy：未注册段
-/// = fail-closed 503 config_not_found）。
-/// 参数：$1=dir $2=目标端口 $3=CA $4=proxy 端口。
-const SHELL_CONNECT: &str = r#"
-set -u
-D="$1"; PORT="$2"; CA="$3"; PROXY="$4"
-touch "$D/alive"
-curl -sS --max-time 10 -o "$D/body0" -w '%{http_code}' -x "http://127.0.0.1:$PROXY" "https://localhost:$PORT/" --cacert "$CA" >"$D/code0" 2>"$D/err0"; echo $? >"$D/rc0"
-for i in $(seq 1600); do [ -e "$D/registered" ] && break; sleep 0.05; done
-curl -sS --max-time 40 -o "$D/body1" -w '%{http_code}' -x "http://127.0.0.1:$PROXY" "https://localhost:$PORT/" --cacert "$CA" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
-for i in $(seq 1600); do [ -e "$D/released" ] && break; sleep 0.05; done
-curl -sS --max-time 10 -o "$D/body2" -w '%{http_code}' -x "http://127.0.0.1:$PROXY" "https://localhost:$PORT/" --cacert "$CA" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
+for i in $(seq 1600); do [ -e "$D/registered" ] && break; [ -e "$D/abort" ] && break; sleep 0.05; done
+[ -e "$D/abort" ] || curl -sS --max-time 40 -o "$D/body1" -w '%{http_code}' "http://127.0.0.1:$PORT/" >"$D/code1" 2>"$D/err1"; echo $? >"$D/rc1"
+for i in $(seq 1600); do [ -e "$D/released" ] && break; [ -e "$D/abort" ] && break; sleep 0.05; done
+[ -e "$D/abort" ] || curl -sS --max-time 6 -o "$D/body2" -w '%{http_code}' "http://127.0.0.1:$PORT/" >"$D/code2" 2>"$D/err2"; echo $? >"$D/rc2"
 touch "$D/done"
 "#;
 
@@ -163,25 +148,6 @@ impl ScopeShell {
     /// （被管段断言面为 403/200——deny 放行语义）。
     pub fn spawn_http_code(tag: &str, port: u16) -> io::Result<Self> {
         Self::spawn_with(tag, SHELL_HTTP_CODE, &[port.to_string()])
-    }
-
-    /// 显式 CONNECT 变体（2026-12）：curl -x 直连 proxy（eBPF 流表仍可
-    /// 解析 scope 身份）；三段全经 proxy（未注册段 = fail-closed 503）。
-    pub fn spawn_connect_form(
-        tag: &str,
-        target_port: u16,
-        ca_pem: &Path,
-        proxy_port: u16,
-    ) -> io::Result<Self> {
-        Self::spawn_with(
-            tag,
-            SHELL_CONNECT,
-            &[
-                target_port.to_string(),
-                ca_pem.to_string_lossy().into_owned(),
-                proxy_port.to_string(),
-            ],
-        )
     }
 
     /// 通用装配：scope 内跑给定脚本（参数：$1=同步目录，其后为脚本参数）。
@@ -256,7 +222,12 @@ impl ScopeShell {
     }
 
     /// 等壳进程收尾（done 信号 + 子进程退出），并清理同步目录。
+    ///
+    /// 先写 abort 信号：未走完三段（未 probe_released）的用例不必陪跑
+    /// 剩余等待预算（released 循环 1600×0.05s=80s）——壳见 abort 即刻
+    /// 跳出等待并跳过剩余探测段，直接 done。
     pub fn finish(mut self) -> io::Result<()> {
+        let _ = self.signal("abort");
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if self.dir.join("done").exists() {

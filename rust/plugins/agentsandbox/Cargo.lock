@@ -162,6 +162,7 @@ dependencies = [
  "agentsandbox-config",
  "agentsandbox-controller",
  "agentsandbox-log",
+ "agentsandbox-proxy",
  "agentsandbox-security",
  "libc",
  "rcgen",

@@ -25,3 +25,10 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 # 场景临时目录（TempDir 自清理）
 tempfile = { workspace = true }
+
+[dev-dependencies]
+# 三个 bind_listener 进程内门禁二进制（契约 / 多端口数据面 / 上游 env
+# 交接，2026-12 自 proxy/tests 迁入）：直调 proxy_init/bind_listener 库
+# API，审计断言经 test-util 捕获缝（install_capture）——仅测试构建启用，
+# 生产构建完全排除该 feature。
+agentsandbox-proxy = { path = "../proxy", features = ["test-util"] }
