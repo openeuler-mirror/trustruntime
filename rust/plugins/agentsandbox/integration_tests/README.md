@@ -1,7 +1,9 @@
 # AgentSandbox E2E 测试防护网（integration_tests）
 
 一句话：本 crate 用**真进程**（真 controller、真 eBPF、真 proxy_proc）端到端验证
-AgentSandbox 安全执法链路——进程级编排，不是 mock 测试。
+AgentSandbox 安全执法链路——进程级编排，不是 mock 测试。另含三个
+bind_listener **进程内**门禁二进制（直调 proxy 库 API + test-util 捕获缝，
+不需 root/eBPF，2026-12 自 proxy/tests 迁入）。
 
 ## 快速开始
 
@@ -29,6 +31,9 @@ e2e.py 自动跑到，无需任何注册。现有场景族：
 | `management_lifecycle.rs` | 管理面协议（8 个用例）：注册/反注册/配置热更/畸形帧/启动环境校验/proxy 缺席（Stub 模式，不需要 root/eBPF） |
 | `data_plane.rs` | 数据面执法：block 拦截、redirect 改道、controller 被 SIGTERM/SIGKILL 后执法与内核态存续性、清场复验（真 eBPF） |
 | `https_chaos.rs` | HTTPS 全链混沌：坏上游矩阵（拒连/握手失败/静默/慢速/证书缺陷）× MITM 供证 × 审计断言，含 proxy 运行中被杀的连接死亡形态（真 eBPF + 真 proxy_proc） |
+| `bind_listener_contract.rs` | bind_listener 绑定契约（进程内）：Fixed/Range 归一、覆盖重绑、端口占用/校验错误面（直调库 API，无需 root） |
+| `bind_listener_multiport_e2e.rs` | bind_listener 多端口数据面（进程内）：bind→proxy_init 启动契约、双端口身份分流、多端口集重绑（install_capture 审计断言，无需 root） |
+| `bind_listener_init_ctx_e2e.rs` | bind_listener 上游 env 交接（进程内）：proxy_init 上下文（上游代理 env）被绑定 serve 采用——init 拉起 serve 链路（无需 root） |
 
 **唯一陷阱**：新建 tests/xxx.rs（= 新测试二进制）必须同步 `script/e2e.py`
 的层级表（PROBE/GATE/FULL_STEPS），否则入口永远跑不到它；往现有文件

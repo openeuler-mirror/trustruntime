@@ -44,9 +44,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use agentsandbox_proxy::bind_listener;
 use agentsandbox_proxy::response::debug::testing::install_capture;
-use agentsandbox_proxy::response::LogKind;
+use agentsandbox_proxy::response::{self, Action, LogKind};
 use agentsandbox_proxy::{
-    proxy_init, Action, FilterConfig, FlowInfoType, ListenSpec, Policy, Protocol, ResolverOutput,
+    proxy_init, FilterConfig, FlowInfoType, ListenSpec, Policy, Protocol, ResolverOutput,
 };
 
 fn localhost(port: u16) -> SocketAddr {
@@ -152,33 +152,13 @@ fn connect_refused(port: u16) -> bool {
 //（SERIAL 锁跨 await 有意为之：串行化触碰进程级全局态（BINDING/
 // 生产组件单例/捕获槽）的完整异步测试体；block_on 驱动不迁移线程，
 // 无跨线程 Send 需求。）
-async fn multiport_routes_each_port_to_its_policy_key() {
+async fn multiport_routes_each_port_to_its_policy_key(pa: u16, pb: u16) {
     let capture = install_capture();
-    let (pa, pb) = (free_port(), free_port());
     let target_port = spawn_plain_echo_target().await;
 
     // 双容器形态：c-allow 全放行 / c-deny 全拒绝；身份按 target 端口区分。
     agentsandbox_proxy::set_filter_config("c-allow", fc_all(Policy::Allow)).unwrap();
     agentsandbox_proxy::set_filter_config("c-deny", fc_all(Policy::Deny)).unwrap();
-    agentsandbox_proxy::register_identity_resolver(
-        Arc::new(
-            move |_src: SocketAddr,
-                  target: SocketAddr,
-                  _proto: Protocol,
-                  _ctx: Option<&(dyn std::any::Any + Send + Sync)>| {
-                let key = match target.port() {
-                    p if p == pa => "c-allow",
-                    p if p == pb => "c-deny",
-                    _ => return None,
-                };
-                Some(ResolverOutput {
-                    key: key.to_string(),
-                    flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/e2e-bin".to_string())],
-                })
-            },
-        ),
-        None,
-    );
 
     // 乱序输入 → 升序返回（期望 = 集合按端口排序——free_port 随机）。
     let bound = bind_listener(ListenSpec::Fixed(vec![localhost(pb), localhost(pa)])).unwrap();
@@ -221,35 +201,12 @@ async fn multiport_routes_each_port_to_its_policy_key() {
 }
 
 // A2：多端口集重绑——新集服务、旧集端口停止 accept。
-async fn multiport_set_rebind_serves_new_ports_only() {
+async fn multiport_set_rebind_serves_new_ports_only(px: u16, py: u16, pz: u16) {
     let capture = install_capture();
-    let (px, py, pz) = (free_port(), free_port(), free_port());
     let target_port = spawn_plain_echo_target().await;
 
     agentsandbox_proxy::set_filter_config("c-x", fc_all(Policy::Allow)).unwrap();
     agentsandbox_proxy::set_filter_config("c-y", fc_all(Policy::Deny)).unwrap();
-    let reg_resolver = |ports: &[(u16, &'static str)]| {
-        let mapping = ports.to_vec();
-        agentsandbox_proxy::register_identity_resolver(
-            Arc::new(
-                move |_src: SocketAddr,
-                      target: SocketAddr,
-                      _proto: Protocol,
-                      _ctx: Option<&(dyn std::any::Any + Send + Sync)>| {
-                    let key = mapping
-                        .iter()
-                        .find(|(p, _)| *p == target.port())
-                        .map(|(_, k)| *k)?;
-                    Some(ResolverOutput {
-                        key: key.to_string(),
-                        flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/e2e-bin".to_string())],
-                    })
-                },
-            ),
-            None,
-        );
-    };
-    reg_resolver(&[(px, "c-x"), (py, "c-y")]);
 
     // 旧集：px 放行 / py 阻断——proxy_init 已完成，重绑走「绑定即 serve」
     // 路径（每端口 spawn serve）。
@@ -261,7 +218,6 @@ async fn multiport_set_rebind_serves_new_ports_only() {
     assert_eq!(status, 403);
 
     // 重绑新集（pz）——旧集端口整体关闭（停止 accept），新集服务。
-    reg_resolver(&[(pz, "c-x")]);
     let bound = bind_listener(ListenSpec::Fixed(vec![localhost(pz)])).unwrap();
     assert_eq!(bound, vec![localhost(pz)]);
     let (status, body) = plain_http_request(pz, &host).await;
@@ -278,10 +234,43 @@ async fn multiport_set_rebind_serves_new_ports_only() {
     assert_eq!(audits.len(), 3);
 }
 
+// K7 契约：register_identity_resolver 进程级仅初始化期注册一次（重复
+// panic）。A1/A2 两场景的端口→policy_key 映射以并集一次性注册——
+// A2 重绑关闭旧集 listener 后旧映射条目不再触达，行为等价逐场景注册。
+fn register_port_key_resolver(mapping: Vec<(u16, &'static str)>) {
+    agentsandbox_proxy::register_identity_resolver(
+        Arc::new(
+            move |_src: SocketAddr,
+                  target: SocketAddr,
+                  _proto: Protocol,
+                  _ctx: Option<&(dyn std::any::Any + Send + Sync)>| {
+                let key = mapping
+                    .iter()
+                    .find(|(p, _)| *p == target.port())
+                    .map(|(_, k)| *k)?;
+                Some(ResolverOutput {
+                    key: key.to_string(),
+                    flow_info: vec![FlowInfoType::BinaryPath("/usr/bin/e2e-bin".to_string())],
+                })
+            },
+        ),
+        None,
+    );
+}
+
 // 主入口：顺序执行全部场景（proxy_init 进程级一次性——A1/A2 的启动
 // 顺序为本二进制的语义前提，不可并行）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multiport_data_plane_all() {
-    multiport_routes_each_port_to_its_policy_key().await;
-    multiport_set_rebind_serves_new_ports_only().await;
+    let (pa, pb) = (free_port(), free_port());
+    let (px, py, pz) = (free_port(), free_port(), free_port());
+    register_port_key_resolver(vec![
+        (pa, "c-allow"),
+        (pb, "c-deny"),
+        (px, "c-x"),
+        (py, "c-y"),
+        (pz, "c-x"),
+    ]);
+    multiport_routes_each_port_to_its_policy_key(pa, pb).await;
+    multiport_set_rebind_serves_new_ports_only(px, py, pz).await;
 }
