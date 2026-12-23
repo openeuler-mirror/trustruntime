@@ -140,8 +140,7 @@ pub struct LogEvent {
 pub type LogHandlerError = String;
 
 /// 统一日志回调类型（lib 集成经 [`register_log_handler`] 注册，重复注册覆盖）。
-pub type LogHandler =
-    Arc<dyn Fn(&LogEvent) -> Result<(), LogHandlerError> + Send + Sync>;
+pub type LogHandler = Arc<dyn Fn(&LogEvent) -> Result<(), LogHandlerError> + Send + Sync>;
 
 /// 已安装的统一回调（None = 未注册——审计 fail-closed / 运行日志丢弃）。
 static CALLBACK: RwLock<Option<LogHandler>> = RwLock::new(None);
@@ -371,7 +370,10 @@ mod tests {
         }
         assert_eq!(events[0].level, LogLevel::Warn);
         assert_eq!(events[0].subsystem, "listener");
-        assert_eq!(events[0].message, serde_json::json!({"message":"bind failed"}).to_string());
+        assert_eq!(
+            events[0].message,
+            serde_json::json!({"message":"bind failed"}).to_string()
+        );
         assert_eq!(events[1].level, LogLevel::Debug);
         assert_eq!(events[2].level, LogLevel::Info);
         assert_eq!(events[3].level, LogLevel::Error);

@@ -39,23 +39,23 @@ pub use init::{proxy_init, ProxyInitError};
 // ===== 系统规格配置 =====
 pub use config::global_config::{set_system_config, system_config, SystemConfig};
 pub use config::global_config::{
-    AuditConfig, CacheConfig, ConnectionConfig, DebugLogConfig, FeatureConfig,
-    GlobalPolicyConfig, ProxyModeConfig, ProtocolSecurityConfig, RuleLimitConfig,
-    SystemConfigError, UpstreamProxyConfig,
+    AuditConfig, CacheConfig, ConnectionConfig, DebugLogConfig, FeatureConfig, GlobalPolicyConfig,
+    ProtocolSecurityConfig, ProxyModeConfig, RuleLimitConfig, SystemConfigError,
+    UpstreamProxyConfig,
 };
 
 // ===== 配置管理 API（SR §4.7）=====
-pub use config::policy::{remove_filter_config, set_filter_config, ConfigError};
 pub use config::policy::define::{
     BinaryRule, FilterConfig, HostRule, HostType, Policy, RuleAction, RuleSet, TargetRule,
 };
+pub use config::policy::{remove_filter_config, set_filter_config, ConfigError};
 
 // ===== CA 注入 API（SR §4.1）=====
 pub use config::cert::{set_ca, CaCert, CertError};
 
 // ===== 策略获取注册 API（SR §4.12）=====
-pub use config::streams_handler::{FlowInfoType, PolicyKeyResolver, Protocol, ResolverOutput};
 pub use config::streams_handler::register_identity_resolver;
+pub use config::streams_handler::{FlowInfoType, PolicyKeyResolver, Protocol, ResolverOutput};
 
 // ===== ask 模式回调 =====
 pub use config::streams_handler::register_ask_handler;

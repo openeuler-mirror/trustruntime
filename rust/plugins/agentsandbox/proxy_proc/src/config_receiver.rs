@@ -130,10 +130,7 @@ fn handle_refresh_policy(msg: &ManagementMessage) -> ManagementResponse {
     let policy_key = payload.policy_key.as_key();
     if let Some(ca) = CA_MATERIAL.get() {
         if let Err(e) = set_ca(&ca.cert_pem, &ca.key_pem) {
-            eprintln!(
-                "[WARN] proxy_proc: set_ca failed: {:?}",
-                e
-            );
+            eprintln!("[WARN] proxy_proc: set_ca failed: {:?}", e);
         }
     }
     match set_filter_config(&policy_key, payload.filter_config) {

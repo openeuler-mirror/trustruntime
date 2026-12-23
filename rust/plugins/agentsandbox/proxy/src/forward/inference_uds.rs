@@ -341,20 +341,26 @@ impl InferenceRouter for UdsRouteDispatcher {
 // ===== 推理路由器单例与 API key 管理（业务流程）=====
 
 /// 推理路由器覆盖（测试注入用）。
-static ROUTER_OVERRIDE: std::sync::RwLock<Option<Arc<dyn agentsandbox_inference::InferenceRouter>>> =
-    std::sync::RwLock::new(None);
+static ROUTER_OVERRIDE: std::sync::RwLock<
+    Option<Arc<dyn agentsandbox_inference::InferenceRouter>>,
+> = std::sync::RwLock::new(None);
 
 /// 设置推理路由器覆盖（测试注入用）。
-pub fn set_inference_router_override(router: Option<Arc<dyn agentsandbox_inference::InferenceRouter>>) {
+pub fn set_inference_router_override(
+    router: Option<Arc<dyn agentsandbox_inference::InferenceRouter>>,
+) {
     *crate::utils::lock::recovered(ROUTER_OVERRIDE.write(), "router_override") = router;
 }
 
 /// 取推理路由器单例（覆盖优先；默认装配 UdsRouteDispatcher）。
 pub fn production_inference_router() -> Arc<dyn agentsandbox_inference::InferenceRouter> {
-    if let Some(r) = crate::utils::lock::recovered(ROUTER_OVERRIDE.read(), "router_override").as_ref() {
+    if let Some(r) =
+        crate::utils::lock::recovered(ROUTER_OVERRIDE.read(), "router_override").as_ref()
+    {
         return r.clone();
     }
-    static ROUTER: std::sync::OnceLock<Arc<dyn agentsandbox_inference::InferenceRouter>> = std::sync::OnceLock::new();
+    static ROUTER: std::sync::OnceLock<Arc<dyn agentsandbox_inference::InferenceRouter>> =
+        std::sync::OnceLock::new();
     ROUTER
         .get_or_init(|| {
             Arc::new(UdsRouteDispatcher::new(
@@ -388,8 +394,7 @@ pub fn set_api_key(
     match path {
         Some(path) => {
             let path = path.to_string_lossy().into_owned();
-            uds_api_key(&path, &req)
-                .ok_or(agentsandbox_inference::ApiKeyError::Delivery)
+            uds_api_key(&path, &req).ok_or(agentsandbox_inference::ApiKeyError::Delivery)
         }
         None => agentsandbox_inference::apply_api_key(&req),
     }

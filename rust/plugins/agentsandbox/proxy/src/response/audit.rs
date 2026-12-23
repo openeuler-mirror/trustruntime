@@ -32,13 +32,9 @@ pub enum ProtocolFields {
         is_tls: bool,
     },
     /// SOCKS5 CONNECT（TCP 隧道）。
-    Socks5Tcp {
-        domain: String,
-    },
+    Socks5Tcp { domain: String },
     /// SOCKS5 UDP ASSOCIATE。
-    Socks5Udp {
-        domain: String,
-    },
+    Socks5Udp { domain: String },
     /// 系统异常（无协议字段）。
     System,
 }
@@ -93,12 +89,32 @@ impl ProtocolFields {
 /// 按 action+reason 映射 LogLevel。
 fn map_audit_level(action: Action, reason: Reason) -> LogLevel {
     match (action, reason) {
-        (_, Reason::CaError | Reason::CertError | Reason::LogWriteError | Reason::TargetTlsError | Reason::System) => LogLevel::Critical,
-        (Action::Deny, Reason::WhitelistMatch | Reason::BlacklistMatch | Reason::DefaultPolicy
-            | Reason::ConfigNotFound | Reason::GroupIdNotFound | Reason::BinaryNotFound
-            | Reason::InferenceRoute | Reason::DnsResolveError | Reason::MalformedPath
-            | Reason::ConnectionRefused | Reason::ConnectionTimeout | Reason::AskTimeout
-            | Reason::AskHandlerMissing | Reason::Socks5Disabled | Reason::Ask) => LogLevel::Error,
+        (
+            _,
+            Reason::CaError
+            | Reason::CertError
+            | Reason::LogWriteError
+            | Reason::TargetTlsError
+            | Reason::System,
+        ) => LogLevel::Critical,
+        (
+            Action::Deny,
+            Reason::WhitelistMatch
+            | Reason::BlacklistMatch
+            | Reason::DefaultPolicy
+            | Reason::ConfigNotFound
+            | Reason::GroupIdNotFound
+            | Reason::BinaryNotFound
+            | Reason::InferenceRoute
+            | Reason::DnsResolveError
+            | Reason::MalformedPath
+            | Reason::ConnectionRefused
+            | Reason::ConnectionTimeout
+            | Reason::AskTimeout
+            | Reason::AskHandlerMissing
+            | Reason::Socks5Disabled
+            | Reason::Ask,
+        ) => LogLevel::Error,
         (Action::Allow, Reason::Ask) => LogLevel::Info,
         (Action::Alert, _) | (Action::Allow, Reason::DefaultPolicy) => LogLevel::Warn,
         (Action::Allow, _) => LogLevel::Info,
@@ -168,12 +184,7 @@ pub(crate) fn utc_now_millis() -> u64 {
 pub fn audit(entry: &AuditLogEntry) -> Result<(), super::LogHandlerError> {
     let message = serde_json::to_string(entry).unwrap_or_else(|_| "{}".to_string());
     let level = map_audit_level(entry.action, entry.reason);
-    super::emit(
-        LogKind::Audit,
-        level,
-        "audit",
-        message,
-    )
+    super::emit(LogKind::Audit, level, "audit", message)
 }
 
 /// 审计条目组装（公共字段——协议无关）。
@@ -266,19 +277,57 @@ mod tests {
 
     #[test]
     fn protocol_fields_category() {
-        assert_eq!(ProtocolFields::Http { domain: "x".into(), method: "GET".into(), url_path: "/".into(), status_code: 200, is_tls: false }.protocol(), "http");
-        assert_eq!(ProtocolFields::Http { domain: "x".into(), method: "GET".into(), url_path: "/".into(), status_code: 200, is_tls: true }.protocol(), "https");
-        assert_eq!(ProtocolFields::Socks5Tcp { domain: "x".into() }.protocol(), "socks5_tcp");
-        assert_eq!(ProtocolFields::Socks5Udp { domain: "x".into() }.protocol(), "socks5_udp");
+        assert_eq!(
+            ProtocolFields::Http {
+                domain: "x".into(),
+                method: "GET".into(),
+                url_path: "/".into(),
+                status_code: 200,
+                is_tls: false
+            }
+            .protocol(),
+            "http"
+        );
+        assert_eq!(
+            ProtocolFields::Http {
+                domain: "x".into(),
+                method: "GET".into(),
+                url_path: "/".into(),
+                status_code: 200,
+                is_tls: true
+            }
+            .protocol(),
+            "https"
+        );
+        assert_eq!(
+            ProtocolFields::Socks5Tcp { domain: "x".into() }.protocol(),
+            "socks5_tcp"
+        );
+        assert_eq!(
+            ProtocolFields::Socks5Udp { domain: "x".into() }.protocol(),
+            "socks5_udp"
+        );
         assert_eq!(ProtocolFields::System.protocol(), "system");
     }
 
     #[test]
     fn audit_level_mapping() {
-        assert_eq!(map_audit_level(Action::Allow, Reason::WhitelistMatch), LogLevel::Info);
-        assert_eq!(map_audit_level(Action::Deny, Reason::BlacklistMatch), LogLevel::Error);
-        assert_eq!(map_audit_level(Action::Allow, Reason::DefaultPolicy), LogLevel::Warn);
-        assert_eq!(map_audit_level(Action::Deny, Reason::CaError), LogLevel::Critical);
+        assert_eq!(
+            map_audit_level(Action::Allow, Reason::WhitelistMatch),
+            LogLevel::Info
+        );
+        assert_eq!(
+            map_audit_level(Action::Deny, Reason::BlacklistMatch),
+            LogLevel::Error
+        );
+        assert_eq!(
+            map_audit_level(Action::Allow, Reason::DefaultPolicy),
+            LogLevel::Warn
+        );
+        assert_eq!(
+            map_audit_level(Action::Deny, Reason::CaError),
+            LogLevel::Critical
+        );
     }
 
     #[test]

@@ -190,9 +190,7 @@ impl FilterConfig {
 /// targetrules 的 method/path 与 binaryrules 的 path 均为合法 glob
 ///（非空且星号数 ≤ 1）；port 预留（不校验）；action 取值由类型系统
 /// 保证；default_policy 取值由类型系统保证。
-pub fn validate_filter_config(
-    fc: &FilterConfig,
-) -> Result<(), ConfigError> {
+pub fn validate_filter_config(fc: &FilterConfig) -> Result<(), ConfigError> {
     for rs in &fc.rule_list {
         validate_ruleset(rs)?;
     }

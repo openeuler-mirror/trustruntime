@@ -60,19 +60,16 @@ use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
 use tokio::net::TcpStream;
 
-use crate::config::global_config;
+use crate::config::cert::{CertService, IssuedCert};
 use crate::forward::context::ConnContext;
 use crate::forward::{
     connect_plain_tcp, connect_upstream_plain, relay_with_idle_timeout, TargetConnectError,
 };
-use crate::config::cert::{CertService, IssuedCert};
 
 /// 每连接 TLS 终止结果（握手成功后的上下文）。
 pub struct MitmHandshake {
     /// 捕获的 SNI 域名。
     pub sni: String,
-    /// MITM 侧协商的 ALPN（原始字节，如 b"h2"/b"http/1.1"；None=未协商）。
-    pub alpn: Option<Vec<u8>>,
 }
 
 /// SNI 捕获 + 动态供证 resolver。
@@ -149,12 +146,6 @@ pub enum MitmError {
     /// ClientHello 无 SNI（config_not_found 语义——域名输入缺失）。
     #[error("config_not_found")]
     NoSni,
-    /// 证书签发失败（cert_error——该连接隔离）。
-    #[error("cert_error")]
-    CertIssue,
-    /// TLS 握手失败（客户端中止/协议不匹配等）。
-    #[error("tls_handshake_failed")]
-    Handshake,
 }
 
 /// 构造 MITM 侧 ServerConfig（每连接一份——resolver 携带 SNI 捕获槽）。
@@ -169,6 +160,7 @@ pub fn server_config(resolver: Arc<SniResolvingCert>) -> ServerConfig {
 }
 
 /// 握手前置检查（CA 可用性——全量 fail-closed 判定，4.2.2）。
+#[cfg_attr(not(test), allow(dead_code))] // 生产路径已内联 has_ca 判定——测试消费。
 pub fn precheck_ca(service: &CertService) -> Result<(), MitmError> {
     if service.has_ca() {
         Ok(())
@@ -177,18 +169,13 @@ pub fn precheck_ca(service: &CertService) -> Result<(), MitmError> {
     }
 }
 
-/// 从握手完成的 TLS 流提取 MITM 上下文（SNI + ALPN）。
+/// 从握手完成的 TLS 流提取 MITM 上下文（SNI）。
 ///
-/// SNI 取 resolver 捕获槽（握手成功则必已写入）；ALPN 取 rustls 协商结果。
-pub fn handshake_context(
-    resolver: &SniResolvingCert,
-    alpn: Option<&[u8]>,
-) -> Result<MitmHandshake, MitmError> {
+/// SNI 取 resolver 捕获槽（握手成功则必已写入）；协商 ALPN 由 serve 层
+/// 经 `TlsStream::get_ref().1.alpn_protocol()` 直接读取观测。
+pub fn handshake_context(resolver: &SniResolvingCert) -> Result<MitmHandshake, MitmError> {
     let sni = resolver.captured_sni().ok_or(MitmError::NoSni)?;
-    Ok(MitmHandshake {
-        sni,
-        alpn: alpn.map(<[u8]>::to_vec),
-    })
+    Ok(MitmHandshake { sni })
 }
 
 // ===== TLS 连接服务入口 =====
@@ -241,7 +228,10 @@ pub async fn serve_tls_bypass(
     let conn = ConnContext {
         policy_key,
         binary_path: None,
-        protocol: crate::forward::context::ProtocolContext::Http { sni: Some(sni.clone()), plaintext: false },
+        protocol: crate::forward::context::ProtocolContext::Http {
+            sni: Some(sni.clone()),
+            plaintext: false,
+        },
         peer,
         local,
     };
